@@ -21,6 +21,8 @@ static NSString *gCachePath = nil;
 /* 文稿自带的章节标题（插件写进去的 ep）。用来判断「这份文稿是不是正在播的这一集」：
  * 以前切到别的源/别的书，旧文稿还挂在浮层上；现在比对 nowPlayingInfo.title，对不上就收起来。 */
 static NSString *gScriptEp = nil;
+static double gScriptDur = 0;   // 文稿那一集的时长（秒），0 = 未知
+static double gScriptOverlap = -1;  // 标题字符重叠度（诊断用）
 static int gScriptMatch = 0;    // 1 匹配 / 0 无法判定（放行） / -1 明确不匹配（隐藏）
 
 static double gBase = 0;        // 上次采到的播放位置（秒）
@@ -212,13 +214,14 @@ static NSString *SDFindLatestScript(void) {
 }
 
 static void SDLoadScript(NSString *path) {
-    if (!path) { gLines = nil; gScriptEp = nil; return; }
+    if (!path) { gLines = nil; gScriptEp = nil; gScriptDur = 0; return; }
     NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) { gLines = nil; gScriptEp = nil; return; }
+    if (!data) { gLines = nil; gScriptEp = nil; gScriptDur = 0; return; }
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if (![obj isKindOfClass:NSDictionary.class]) { gLines = nil; gScriptEp = nil; return; }
+    if (![obj isKindOfClass:NSDictionary.class]) { gLines = nil; gScriptEp = nil; gScriptDur = 0; return; }
     gScriptEp = SDStr(((NSDictionary *)obj)[@"ep"]);
     if (!gScriptEp.length) gScriptEp = SDStr(((NSDictionary *)obj)[@"title"]);
+    gScriptDur = SDNum(((NSDictionary *)obj)[@"dur"]);
     id lines = ((NSDictionary *)obj)[@"lines"];
     if (![lines isKindOfClass:NSArray.class] || [lines count] == 0) { gLines = nil; return; }
     gLines = lines;
@@ -250,32 +253,68 @@ static NSInteger SDEpNum(NSString *s) {
     return [s substringWithRange:[m rangeAtIndex:1]].integerValue;
 }
 
-static BOOL SDTitleRelated(NSString *a, NSString *b) {
-    if (!a.length || !b.length) return YES;         // 缺一边就算「分不出来」，别误伤
-    if ([a isEqualToString:b]) return YES;
-    if ([a rangeOfString:b].location != NSNotFound) return YES;
-    if ([b rangeOfString:a].location != NSNotFound) return YES;
-    return NO;
+/* 「第、集、我、你」这类字在什么标题里都有，算重叠度时必须剔掉，
+ * 否则两本毫不相干的书光靠这些字就能刷出 0.3 的相似度。 */
+static BOOL SDStopChar(unichar c) {
+    static NSString *stop = @"第集章回节话期的了是我你他她它们在有和与就都也还把被让给对从到这那个上下中小一二三四五六七八九十零百千万";
+    return [stop rangeOfString:[NSString stringWithCharacters:&c length:1]].location != NSNotFound;
+}
+
+/* 标题相似度 = 汉字/字母/数字集合的交集 ÷ 较小那一边的大小。
+ * 用集合而不是子串包含：宿主常把「书名 + 集名 + 时长」拼在一个 title 里，
+ * 包含判断会把同一集判成不相关（实测新 IPA 因此把浮层全藏了）。 */
+static double SDOverlap(NSString *a, NSString *b) {
+    if (!a.length || !b.length) return 0;
+    NSMutableSet *sa = [NSMutableSet set], *sb = [NSMutableSet set];
+    for (NSUInteger i = 0; i < a.length; i++) {
+        unichar c = [a characterAtIndex:i];
+        if (c < 0x80) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) continue;
+        }
+        if (SDStopChar(c)) continue;
+        [sa addObject:@(c)];
+    }
+    for (NSUInteger i = 0; i < b.length; i++) {
+        unichar c = [b characterAtIndex:i];
+        if (c < 0x80) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) continue;
+        }
+        if (SDStopChar(c)) continue;
+        [sb addObject:@(c)];
+    }
+    if (!sa.count || !sb.count) return 0;
+    NSMutableSet *in = [NSMutableSet setWithSet:sa];
+    [in intersectSet:sb];
+    return (double)in.count / (double)MIN(sa.count, sb.count);
 }
 
 /* 判定当前文稿是否属于正在播的曲目。
- * 返回 1 匹配、-1 明确不匹配、0 信息不足（保守放行）。
- * 规则：
- *   - 两边都有集号：集号不同 → 不匹配；集号相同再看标题是否相关（挡跨源撞集号）。
- *   - 只有文稿有集号、当前标题没集号 → 当前可能只给了书名，判不了，放行。
- *   - 老文稿没有 ep 字段 → 放行（保持旧行为）。 */
+ * 返回 1 匹配、-1 明确不匹配、0 信息不足（保守放行）。优先级：
+ *   1) 时长 —— 最可靠，两集时长差 3 秒以上基本不可能是同一集，跟标题格式无关；
+ *   2) 集号 —— 都能抽到就比，不同直接否（标题极像时放行）；
+ *   3) 标题重叠度 —— 兜底，低于 0.15 视为别的书；
+ *   4) 判不了（当前标题没有集号、可能只给了书名）→ 放行，宁可多显示也别乱藏。 */
 static int SDScriptMatch(NSDictionary *info) {
-    if (!gScriptEp.length) return 0;
+    if (!gScriptEp.length && gScriptDur <= 0) return 0;
     NSString *now = SDStr(info[MPMediaItemPropertyTitle]);
+    double nd = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
+    if (nd <= 0) nd = gDur;
+
+    if (gScriptDur > 30 && nd > 30) {
+        return (fabs(gScriptDur - nd) <= 3.0) ? 1 : -1;
+    }
     if (!now.length) return 0;
     NSString *a = SDNorm(gScriptEp), *b = SDNorm(now);
+    double ov = SDOverlap(a, b);
+    gScriptOverlap = ov;
     NSInteger ea = SDEpNum(a), eb = SDEpNum(b);
     if (ea > 0 && eb > 0) {
-        if (ea != eb) return -1;
-        return SDTitleRelated(a, b) ? 1 : -1;
+        if (ea != eb) return (ov >= 0.9) ? 1 : -1;
+        return (ov >= 0.15) ? 1 : -1;
     }
+    if (ov >= 0.5) return 1;
     if (eb == 0) return 0;
-    return SDTitleRelated(a, b) ? 1 : -1;
+    return (ov < 0.15) ? -1 : 1;
 }
 
 /* 当前播放位置：nowPlayingInfo 只在状态变化时刷新，暂停时不走，
@@ -491,9 +530,10 @@ static void SDRender(void) {
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         NSString *dbg = [NSString stringWithFormat:
-                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d %ld/%ld %@",
+                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d ov=%.2f sd=%.0f/%.0f %ld/%ld %@",
                          t, (int)fromPlayer, gLead, gRate, (long)ps, (int)playing,
-                         gScriptMatch, (long)(idx + 1), (long)cnt, fn];
+                         gScriptMatch, gScriptOverlap, gScriptDur, dur,
+                         (long)(idx + 1), (long)cnt, fn];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:10],
             NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.55]
@@ -599,6 +639,7 @@ static void SDInstallGesture(void) {
  * 插件侧没有 list/delete 接口，所以只能由浮层顺手清：按 mtime 保留最近 150 份、
  * 总量不超过 24MB，多出来的直接删。删掉不影响播放 —— 插件下次播到那一集会重新抓（约 1 秒）。 */
 static const NSInteger kSDKeepFiles = 150;
+static const NSInteger kSDKeepMaps = 8;
 static const long long kSDKeepBytes = 24LL * 1024 * 1024;
 
 static void SDTrimCache(void) {
@@ -625,36 +666,42 @@ static void SDTrimCache(void) {
                 if (full.pathComponents.count < 12) [stack addObject:full];
                 continue;
             }
-            /* 只动我们自己的文稿副本：script_<id>.json，绝不碰 current */
-            if (![it hasPrefix:@"script_"] || ![it hasSuffix:@".json"]) continue;
-            if ([it isEqualToString:@"script_current.json"]) continue;
+            /* 只动我们自己的文件：script_<id>.json 与 epmap_<bid>.json，绝不碰 current */
+            BOOL isScript = ([it hasPrefix:@"script_"] && ![it isEqualToString:@"script_current.json"]);
+            BOOL isMap = [it hasPrefix:@"epmap_"];
+            if ((!isScript && !isMap) || ![it hasSuffix:@".json"]) continue;
             NSDictionary *attr = [fm attributesOfItemAtPath:full error:NULL];
             NSDate *d = attr[NSFileModificationDate];
             if (!d) continue;
-            [found addObject:@{@"p": full, @"d": d,
+            [found addObject:@{@"p": full, @"d": d, @"m": @(isMap),
                                @"s": @([(NSNumber *)attr[NSFileSize] longLongValue])}];
         }
     }
-    if ((NSInteger)found.count <= kSDKeepFiles) {
-        long long total = 0;
-        for (NSDictionary *f in found) total += [(NSNumber *)f[@"s"] longLongValue];
-        if (total <= kSDKeepBytes) return;
+    NSInteger nScript = 0, nMap = 0;
+    long long total = 0;
+    for (NSDictionary *f in found) {
+        total += [(NSNumber *)f[@"s"] longLongValue];
+        if ([(NSNumber *)f[@"m"] boolValue]) nMap++; else nScript++;
     }
+    if (nScript <= kSDKeepFiles && nMap <= kSDKeepMaps && total <= kSDKeepBytes) return;
     [found sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
         return [(NSDate *)y[@"d"] compare:(NSDate *)x[@"d"]];      /* 新的排前面 */
     }];
-    NSInteger keep = 0, removed = 0;
+    NSInteger keep = 0, keepMap = 0, removed = 0;
     long long kept = 0;
     for (NSDictionary *f in found) {
         long long sz = [(NSNumber *)f[@"s"] longLongValue];
-        if (keep < kSDKeepFiles && kept + sz <= kSDKeepBytes) {
-            keep++; kept += sz; continue;
+        BOOL isMap = [(NSNumber *)f[@"m"] boolValue];
+        if (isMap ? (keepMap < kSDKeepMaps)
+                  : (keep < kSDKeepFiles && kept + sz <= kSDKeepBytes)) {
+            if (isMap) keepMap++; else { keep++; kept += sz; }
+            continue;
         }
         if ([fm removeItemAtPath:f[@"p"] error:NULL]) removed++;
     }
     if (removed) {
-        NSLog(@"[sstsdoc] 清理旧文稿 %ld 份，保留 %ld 份 / %.1f MB",
-              (long)removed, (long)keep, kept / 1048576.0);
+        NSLog(@"[sstsdoc] 清理旧文稿 %ld 份，保留文稿 %ld 份 / %.1f MB、章节表 %ld 份",
+              (long)removed, (long)keep, kept / 1048576.0, (long)keepMap);
     }
 }
 
@@ -675,7 +722,7 @@ static void SDTick(void) {
             if (d) mt = d.timeIntervalSince1970;
         }
         if (!p) {
-            if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; gScriptEp = nil; }
+            if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; gScriptEp = nil; gScriptDur = 0; }
         } else if (force || ![p isEqualToString:gCachePath] || fabs(mt - gCacheMTime) > 0.05) {
             gCachePath = p;
             gCacheMTime = mt;
