@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <AVFoundation/AVFoundation.h>
+#import <objc/runtime.h>
 
 /*
  * ssts 文稿浮层（自签 dylib，非越狱）
@@ -24,16 +25,66 @@ static double gRate = 1.0;
 static double gDur = 0;
 static double gLastElapsed = -1;   // 上一次见到的 elapsed，用来判断宿主有没有重推
 static double gLastElapsedAt = 0;  // elapsed 上次变化的时刻
-static NSString *gTrackKey = nil;  // 曲目标识（title|artist|dur），变了就是换集/换书
+static NSString *gTrackKey = nil;  // 曲目标识（title|artist），变了就是换集/换书
+static double gTrackKeyAt = 0;     // 标识上次变化的时刻（1 秒去抖，防抖掉进度）
 static BOOL gForceScan = NO;       // 换集/换书时立刻重扫缓存
 static NSInteger gCurIdx = -1;
 static NSInteger gClockFixes = 0;  // 对表次数（只在诊断模式下显示）
 
 /* 宿主播放器实例。nowPlayingInfo 靠不住（起播 rate 写 0、elapsed 不刷新），
- * 唯一可信的地面真值是播放器自己的 currentTime，所以去视图树里把 AVPlayerLayer 找出来。
- * 用弱引用：宿主换了播放器我们跟着换，不会把旧实例吊着不放。 */
+ * 唯一可信的地面真值是播放器自己的 currentTime。
+ * ⚠️ 纯音频播放**不会创建 AVPlayerLayer**，走视图树是找不到的（实测 pl=0），
+ * 所以只能从 -[AVPlayer play] 这类调用上把实例抓下来。 */
 static __weak AVPlayer *gPlayer = nil;
 static __weak AVPlayerItem *gPlayerItem = nil;
+static __weak AVAudioPlayer *gAPlayer = nil;
+
+@interface AVPlayer (SDHook)
+@end
+
+@implementation AVPlayer (SDHook)
+/* 交换实现后，[self sd_play] 调的就是 AVPlayer 原来的 -play */
+- (void)sd_play { gPlayer = self; [self sd_play]; }
+- (void)sd_pause { [self sd_pause]; }
+- (void)sd_playImmediatelyAtRate:(float)r { gPlayer = self; [self sd_playImmediatelyAtRate:r]; }
+- (void)sd_replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item {
+    gPlayer = self;
+    [self sd_replaceCurrentItemWithPlayerItem:item];
+}
+@end
+
+@interface AVAudioPlayer (SDHook)
+@end
+
+@implementation AVAudioPlayer (SDHook)
+- (BOOL)sd_ap_play { gAPlayer = self; return [self sd_ap_play]; }
+- (void)sd_ap_pause { [self sd_ap_pause]; }
+@end
+
+static void SDPatch(Class cls, SEL orig, SEL alt) {
+    Method a = class_getInstanceMethod(cls, orig);
+    Method b = class_getInstanceMethod(cls, alt);
+    if (a && b) method_exchangeImplementations(a, b);
+}
+
+static void SDInstallHooks(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    Class ap = NSClassFromString(@"AVPlayer");
+    if (ap) {
+        SDPatch(ap, @selector(play), @selector(sd_play));
+        SDPatch(ap, @selector(pause), @selector(sd_pause));
+        SDPatch(ap, @selector(playImmediatelyAtRate:), @selector(sd_playImmediatelyAtRate:));
+        SDPatch(ap, @selector(replaceCurrentItemWithPlayerItem:),
+                   @selector(sd_replaceCurrentItemWithPlayerItem:));
+    }
+    Class a2 = NSClassFromString(@"AVAudioPlayer");
+    if (a2) {
+        SDPatch(a2, @selector(play), @selector(sd_ap_play));
+        SDPatch(a2, @selector(pause), @selector(sd_ap_pause));
+    }
+}
 
 /* 显示策略：默认「没有文稿就彻底不显示」。三指双击切到常显诊断模式，
  * 状态写进 NSUserDefaults，杀掉 App 也保留。 */
@@ -49,7 +100,7 @@ static BOOL gDragging = NO;
 /* 文稿提前量（秒）。ASR 的 start_time 是「这句开始发声中」的时刻，
  * 但人眼希望「马上要读到」就先亮起来，所以通常要往前推一点。
  * 双指在浮层上上下滑可调（±0.1s/次），会写进 NSUserDefaults，不用重新出包。 */
-static double gLead = 0.35;
+static double gLead = 0.2;
 
 /* 带内边距的 UILabel：直接给 UILabel 设背景色时文字会贴边，圆角也不好看。
  * UIEdgeInsets 是 4 个独立标量，必须平铺写，用 {{a,b},{c,d}} 会被当成两个标量
@@ -119,6 +170,11 @@ static NSString *SDFindLatestScript(void) {
 
     NSString *best = nil;
     NSDate *bestDate = nil;
+    /* 插件每次播放都会把「当前这一集」的文稿额外写一份 script_current.json。
+     * 之所以不用「最新 mtime 的 script_<cid>.json」：重播以前听过的集时插件走缓存、
+     * 不重写文件，mtime 反而是别的集更新 —— 于是浮层显示上一集的文稿（实测踩过）。 */
+    NSString *cur = nil;
+    NSDate *curDate = nil;
     int guard = 0;
 
     while (stack.count && guard++ < 3000) {
@@ -139,12 +195,16 @@ static NSString *SDFindLatestScript(void) {
             }
             if (![it hasPrefix:@"script_"] || ![it hasSuffix:@".json"]) continue;
             NSDate *d = [fm attributesOfItemAtPath:full error:NULL][NSFileModificationDate];
+            if ([it isEqualToString:@"script_current.json"]) {
+                if (!curDate || [d compare:curDate] == NSOrderedDescending) { curDate = d; cur = full; }
+                continue;
+            }
             if (!bestDate || [d compare:bestDate] == NSOrderedDescending) {
                 bestDate = d; best = full;
             }
         }
     }
-    return best;
+    return cur ? cur : best;
 }
 
 static void SDLoadScript(NSString *path) {
@@ -208,13 +268,26 @@ static AVPlayer *SDFindPlayer(void) {
 
 /* 播放器时间（秒）。找不到播放器返回 -1，调用方退回 nowPlayingInfo 推算。 */
 static double SDPlayerTime(BOOL *playing, AVPlayer **outPlayer) {
-    AVPlayer *p = SDFindPlayer();
-    if (!p) return -1;
-    if (outPlayer) *outPlayer = p;
-    double t = CMTimeGetSeconds(p.currentTime);
-    if (!isfinite(t) || t < 0) return -1;
-    if (playing) *playing = (p.rate > 0.01f);
-    return t;
+    AVPlayer *p = gPlayer;
+    if (!p || !p.currentItem) p = SDFindPlayer();      /* hook 没抓到就退回 layer 扫描 */
+    if (p) {
+        double t = CMTimeGetSeconds(p.currentTime);
+        if (isfinite(t) && t >= 0) {
+            if (outPlayer) *outPlayer = p;
+            if (playing) *playing = (p.rate > 0.01f);
+            return t;
+        }
+    }
+    AVAudioPlayer *ap = gAPlayer;
+    if (ap) {
+        double t = ap.currentTime;
+        if (isfinite(t) && t >= 0) {
+            if (outPlayer) *outPlayer = nil;
+            if (playing) *playing = ap.isPlaying;
+            return t;
+        }
+    }
+    return -1;
 }
 
 static void SDRender(void) {
@@ -259,7 +332,10 @@ static void SDRender(void) {
         if (gPlayerItem && pl.currentItem && pl.currentItem != gPlayerItem) gForceScan = YES;
         gPlayerItem = pl.currentItem;
     } else {
-        /* 兜底：拿不到播放器（纯 AVAudioPlayer / FFmpeg 输出）才用 nowPlayingInfo 推算 */
+        /* 兜底：hook 也没抓到播放器时才用 nowPlayingInfo 推算。
+         * 重要教训：宿主在播放中**几乎不刷新 elapsed**，只在暂停 / 拖动 / 换集时推一次。
+         * 所以「elapsed 变了」就是真变化（包括倒退的拖动），一律采纳；
+         * 反过来，绝不能按周期或按曲目标识频繁重置基准 —— 那会把进度反复打回 0。 */
         BOOL psKnown = (ps != MPNowPlayingPlaybackStateUnknown);
         if (psKnown) {
             playing = (ps == MPNowPlayingPlaybackStatePlaying);
@@ -269,22 +345,25 @@ static void SDRender(void) {
             playing = (now - gLastElapsedAt < 20.0) || eChanged;
         }
 
-        NSString *key = [NSString stringWithFormat:@"%@|%@|%.1f",
-                         SDStr(info[MPMediaItemPropertyTitle]),
-                         SDStr(info[MPMediaItemPropertyArtist]), dur];
-        if (![key isEqualToString:gTrackKey]) {
-            gTrackKey = key; gForceScan = YES;
-            gLastElapsed = -1;
-            gBase = elapsed; gBaseAt = now;
-        }
+        if (eChanged) { gBase = elapsed; gBaseAt = now; gClockFixes++; }
 
-        BOOL fresh = (npRate != gRate) || eChanged;
-        if (fresh) {
-            double guess = SDCurrentTime();
-            if (!playing || elapsed >= guess - 2.0) {
-                gBase = elapsed; gBaseAt = now; gClockFixes++;
+        /* 曲目标识只用来触发缓存重扫，并且加 1 秒去抖：
+         * 之前无脑重置基准，而标识里的时长 / 演出者会在刷新中抖动，导致每帧都把进度打回起点，
+         * 表现就是「起播后时间一直是 0，暂停才对」。 */
+        NSString *key = [NSString stringWithFormat:@"%@|%@",
+                         SDStr(info[MPMediaItemPropertyTitle]),
+                         SDStr(info[MPMediaItemPropertyArtist])];
+        if (![key isEqualToString:gTrackKey]) {
+            if (now - gTrackKeyAt > 1.0) {
+                BOOL sameTrackName = (gTrackKey != nil &&
+                                      [key hasPrefix:[gTrackKey componentsSeparatedByString:@"|"].firstObject ?: @""]);
+                gTrackKey = key;
+                gTrackKeyAt = now;
+                gForceScan = YES;
+                if (!sameTrackName) { gBase = (elapsed > 0.5 ? elapsed : 0); gBaseAt = now; }
             }
         }
+
         gRate = playing ? (npRate > 0.01 ? npRate : 1.0) : 0.0;
         t = SDCurrentTime();
     }
@@ -550,6 +629,9 @@ static void SDSetup(void) {
 }
 
 __attribute__((constructor)) static void SDEntry(void) {
+    /* hook 必须尽早装：播放器实例是在 -[AVPlayer play] 那一刻抓到的，
+     * 装晚了就拿不到（纯音频没有 AVPlayerLayer，没别的地方能找到它）。 */
+    SDInstallHooks();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ SDSetup(); });
 }
