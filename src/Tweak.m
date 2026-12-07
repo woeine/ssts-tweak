@@ -28,6 +28,13 @@ static int gScriptMatch = 0;     // 1 匹配 / 0 判不了（放行） / -1 明�
 /* 「不同」要持续一段时间才真隐藏：同书切集时新文稿通常 1 秒内就到，
  * 立刻藏会造成闪一下。1.5 秒还不同，才认定是切了源/换了书。 */
 static double gBadSince = 0;
+/* 换曲后等新稿：换集/换源时插件会写新的 script_current.json。
+ * 换了内容却 3 秒都等不到新稿 → 这份文稿不属于现在放的东西。
+ * 不依赖标题格式、时长、域名，任何字符串比对都做不到这么准。 */
+static BOOL gWaitScript = NO;
+static double gWaitAt = 0;
+static NSString *gSigTitle = nil;
+static NSString *gNowTitle = nil;   // 诊断用
 static double gBase = 0;        // 上次采到的播放位置（秒）
 static double gBaseAt = 0;      // 采集时刻（CACurrentMediaTime）
 static double gRate = 1.0;
@@ -229,6 +236,7 @@ static void SDLoadScript(NSString *path) {
     if (![lines isKindOfClass:NSArray.class] || [lines count] == 0) { gLines = nil; return; }
     gLines = lines;
     gCurIdx = -1;
+    gWaitScript = NO;      /* 新稿到了，说明换曲后插件已经跟上 */
 }
 
 /* 比对用：去空格和常见分隔符，免得「第1集 刚下刑场」和「第1集刚下刑场」被判成两集。 */
@@ -398,19 +406,42 @@ static void SDRender(void) {
 
     NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo ?: @{};
 
-    /* 两步：① 没有文稿 → 隐藏；② 有文稿但要确认它属于正在播的这一集。
-     * 判定保守（见 SDScriptMatch）：判不了就放行，只有时长和标题都指向不同才藏。 */
-    gScriptMatch = SDScriptMatch(info);
+    /* ① 换曲检测：AVPlayerItem 换了、或 nowPlayingInfo 的标题变了，就是换了内容。
+     *    插件会在 1 秒内写新的 script_current.json（SDLoadScript 里清 gWaitScript）；
+     *    3 秒还没等到新稿 → 旧稿，直接判不同。首次进入不算换曲，否则一启动就误判。 */
+    AVPlayer *pp0 = SDFindPlayer();
+    AVPlayerItem *ci = pp0 ? pp0.currentItem : nil;
+    gNowTitle = SDStr(info[MPMediaItemPropertyTitle]);
+    BOOL trackChanged = NO;
+    if (ci) {
+        /* 有 item 就只信 item —— 宿主偶尔会往 title 里拼时长/进度，按标题判会假换曲，
+         * 一旦假换曲又没新稿，3 秒后就把正常文稿藏了。 */
+        if (gPlayerItem && ci != gPlayerItem) trackChanged = YES;
+        gPlayerItem = ci;
+    } else if (gSigTitle && ![gSigTitle isEqualToString:(gNowTitle ?: @"")]) {
+        trackChanged = YES;
+    }
+    gSigTitle = gNowTitle ?: @"";
+    if (trackChanged) { gWaitScript = YES; gWaitAt = CACurrentMediaTime(); }
 
-    /* 判成「不是这一集」后不立刻藏：同书切集时新文稿约 1 秒内到，立刻藏会闪一下。
-     * 连续 1.5 秒都对不上，才认定切了源或换了书。 */
+    /* ② 有文稿才谈归属；判不了就放行，只有证据够硬才藏（见 SDScriptMatch）。 */
+    double nowT = CACurrentMediaTime();
+    BOOL waited = (gWaitScript && nowT - gWaitAt >= 3.0);
+    if (waited) {
+        gScriptMatch = -1;
+    } else {
+        gScriptMatch = SDScriptMatch(info);
+    }
+
+    /* ③ 判成「不是这一集」后不立刻藏：同书切集时新文稿约 1 秒内到，立刻藏会闪一下。
+     *    已经等满 3 秒的（换曲没新稿）不用再等这 1.5 秒。 */
     if (gScriptMatch < 0) {
-        if (gBadSince <= 0) gBadSince = CACurrentMediaTime();
+        if (gBadSince <= 0) gBadSince = nowT;
     } else {
         gBadSince = 0;
     }
     BOOL mismatch = (gScriptMatch < 0 && gBadSince > 0 &&
-                     CACurrentMediaTime() - gBadSince >= 1.5);
+                     (waited || nowT - gBadSince >= 1.5));
 
     /* 诊断模式（三指双击）不看这两条，永远显示，方便排查 */
     if (!gAlwaysShow && (gLines.count == 0 || mismatch)) {
@@ -492,10 +523,11 @@ static void SDRender(void) {
     if (gLines.count == 0) {
         NSString *msg = info.count ? @"等待文稿…" : @"等待播放信息…";
         if (gAlwaysShow) {
-            msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  m=%d  %lu 行  %@\nep=%@",
+            msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  m=%d  %lu 行  %@\nep=%@\ntt=%@",
                    (int)fromPlayer, elapsed, gRate, rateKnown ? @"" : @"(缺)",
                    gScriptMatch, (unsigned long)gLines.count,
-                   [gCachePath lastPathComponent] ?: @"无缓存", gScriptEp ?: @"无"];
+                   [gCachePath lastPathComponent] ?: @"无缓存", gScriptEp ?: @"无",
+                   gNowTitle.length > 18 ? [gNowTitle substringToIndex:18] : (gNowTitle ?: @"")];
         }
         gLabel.attributedText = [[NSAttributedString alloc] initWithString:msg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightMedium],
@@ -537,15 +569,18 @@ static void SDRender(void) {
     /* 诊断行：t=时间(=播放器 currentTime) pl=1 表示读到了播放器实例 e=宿主 elapsed
      * r=倍速 ps=播放状态 行=当前行/总行 文件=缓存文件名尾号。
      * 拿不到播放器时**自动显示**，不用手势 —— 否则出问题时连证据都没有。 */
-    if (gAlwaysShow || !fromPlayer) {
+    /* 诊断行：常显模式、拿不到播放器、或归属判定不是「确定匹配」时自动出现，
+     * 免得出了问题却看不到证据。正常播放（m=1）时不显示。 */
+    if (gAlwaysShow || !fromPlayer || gScriptMatch != 1) {
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         double bd = (gBadSince > 0) ? (CACurrentMediaTime() - gBadSince) : 0;
+        NSString *tts = (gNowTitle.length > 12) ? [gNowTitle substringToIndex:12] : (gNowTitle ?: @"");
         NSString *dbg = [NSString stringWithFormat:
-                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@",
+                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d w=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@\ntt=%@",
                          t, (int)fromPlayer, gLead, gRate, (long)ps, (int)playing,
-                         gScriptMatch, bd, gScriptOv, gScriptDur, dur,
-                         (long)(idx + 1), (long)cnt, fn];
+                         gScriptMatch, (int)gWaitScript, bd, gScriptOv, gScriptDur, dur,
+                         (long)(idx + 1), (long)cnt, fn, tts];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:10],
             NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.55]
