@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 
 /*
  * ssts 文稿浮层（自签 dylib，非越狱）
@@ -29,18 +30,31 @@ static NSString *SDStr(id v) {
     return [v description] ?: @"";
 }
 
+/* NSDictionary 的 subscript 返回 id，直接发 doubleValue 会让 clang 以为返回 id
+ * （指针转 double 报错），必须显式当成 NSNumber。 */
+static double SDNum(id v) {
+    if ([v isKindOfClass:NSNumber.class]) return [(NSNumber *)v doubleValue];
+    if ([v isKindOfClass:NSString.class]) return [(NSString *)v doubleValue];
+    return 0;
+}
+
 /* 在 App 沙箱里找插件写下的最新文稿缓存。
- * 宿主不公开缓存路径，只能递归找：深度受限、每 3 秒最多扫一次。 */
+ * 宿主不公开缓存路径，只能扫；起点限定 Documents / Library，深度限 10，避免扫到音频缓存。 */
 static NSString *SDFindLatestScript(void) {
-    if (gCachePath) return gCachePath;
     NSString *home = NSHomeDirectory();
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:home];
+    NSMutableArray *stack = [NSMutableArray array];
+    for (NSString *sub in @[@"Documents", @"Library", @"tmp"]) {
+        NSString *p = [home stringByAppendingPathComponent:sub];
+        if ([fm fileExistsAtPath:p]) [stack addObject:p];
+    }
+    if (!stack.count) [stack addObject:home];
+
     NSString *best = nil;
     NSDate *bestDate = nil;
     int guard = 0;
 
-    while (stack.count && guard++ < 4000) {
+    while (stack.count && guard++ < 3000) {
         NSString *dir = stack.lastObject;
         [stack removeLastObject];
         NSArray *items = [fm contentsOfDirectoryAtPath:dir error:NULL];
@@ -50,9 +64,9 @@ static NSString *SDFindLatestScript(void) {
             BOOL isDir = NO;
             if (![fm fileExistsAtPath:full isDirectory:&isDir]) continue;
             if (isDir) {
-                /* 只往可能放缓存的地方下钻，避免扫到音频缓存目录里成千上万个块 */
-                if ([it isEqualToString:@"ThunderDownload"]) continue;
-                if ([it isEqualToString:@"tmp"]) continue;
+                /* 音频分块缓存目录会有上万个条目，直接跳过 */
+                if ([it isEqualToString:@"lite_new_player_cache"]) continue;
+                if ([it isEqualToString:@"com.apple.nsurlsessiond"]) continue;
                 if (full.pathComponents.count < 12) [stack addObject:full];
                 continue;
             }
@@ -63,7 +77,6 @@ static NSString *SDFindLatestScript(void) {
             }
         }
     }
-    gCachePath = best;
     return best;
 }
 
@@ -91,7 +104,7 @@ static NSInteger SDIndexAt(double t) {
     double ms = t * 1000.0;
     NSInteger idx = 0;
     for (NSInteger i = 0; i < (NSInteger)gLines.count; i++) {
-        double st = [gLines[i][@"t"] doubleValue];
+        double st = SDNum(gLines[i][@"t"]);
         if (st <= ms) idx = i; else break;
     }
     return idx;
@@ -103,9 +116,9 @@ static void SDRender(void) {
     NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo ?: @{};
     NSString *title = SDStr(info[MPMediaItemPropertyTitle]);
     NSString *artist = SDStr(info[MPMediaItemPropertyArtist]);
-    double dur = [info[MPMediaItemPropertyPlaybackDuration] doubleValue];
-    double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
-    double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
+    double dur = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
+    double elapsed = SDNum(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
+    double rate = SDNum(info[MPNowPlayingInfoPropertyPlaybackRate]);
 
     /* 校准基准：宿主每次推送 nowPlayingInfo 都重新对表 */
     if (dur > 0) gDur = dur;
@@ -138,7 +151,6 @@ static void SDRender(void) {
     }
 
     gLabel.text = s;
-    [gLabel sizeToFit];
     CGRect b = UIScreen.mainScreen.bounds;
     CGFloat w = b.size.width - 32;
     CGSize fit = [gLabel sizeThatFits:CGSizeMake(w - 16, CGFLOAT_MAX)];
@@ -146,13 +158,17 @@ static void SDRender(void) {
 }
 
 static void SDTick(void) {
-    /* 每 3 秒重新找一次缓存（插件可能刚为一集写好新文件） */
+    /* 每 5 秒重扫一次：换集后插件会写新的 script_<itemId>.json，
+     * 只有路径变了才重新解析，避免同一集反复读盘。 */
     static double lastScan = 0;
     double now = CACurrentMediaTime();
-    if (!gLines.count && now - lastScan > 3.0) {
+    if (now - lastScan > 5.0) {
         lastScan = now;
         NSString *p = SDFindLatestScript();
-        if (p) SDLoadScript(p);
+        if (p && ![p isEqualToString:gCachePath]) {
+            gCachePath = p;
+            SDLoadScript(p);
+        }
     }
     SDRender();
 }
@@ -177,6 +193,7 @@ static void SDSetup(void) {
     gWindow = [[UIWindow alloc] initWithWindowScene:scene];
     gWindow.windowLevel = UIWindowLevelNormal + 1;
     gWindow.backgroundColor = UIColor.clearColor;
+    gWindow.userInteractionEnabled = NO;    // 窗口本身也不吃触摸，事件直接落到宿主窗口
 
     UIViewController *vc = [UIViewController new];
     vc.view.backgroundColor = UIColor.clearColor;
