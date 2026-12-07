@@ -22,6 +22,9 @@ static double gBaseAt = 0;      // 采集时刻（CACurrentMediaTime）
 static double gRate = 1.0;
 static double gDur = 0;
 static double gLastElapsed = -1;   // 上一次见到的 elapsed，用来判断宿主有没有重推
+static double gLastElapsedAt = 0;  // elapsed 上次变化的时刻
+static NSString *gTrackKey = nil;  // 曲目标识（title|artist|dur），变了就是换集/换书
+static BOOL gForceScan = NO;       // 换集/换书时立刻重扫缓存
 static NSInteger gCurIdx = -1;
 static NSInteger gClockFixes = 0;  // 对表次数（只在诊断模式下显示）
 
@@ -33,7 +36,7 @@ static double gCacheMTime = 0;
 
 /* 浮层位置（归一化中心点，0~1）。长按拖动后写进 NSUserDefaults，重启也保留。 */
 static CGFloat gPosX = 0.5;
-static CGFloat gPosY = 0.58;
+static CGFloat gPosY = 0.50;   // 默认摆在屏幕中线偏上，别压住下面那排播放按钮
 static BOOL gDragging = NO;
 
 /* 带内边距的 UILabel：直接给 UILabel 设背景色时文字会贴边，圆角也不好看。
@@ -76,15 +79,18 @@ static double SDNum(id v) {
     return 0;
 }
 
-/* 按归一化中心点摆浮层。拖动过程中不重摆 —— 否则每 0.5 秒一次的渲染会把它拽回去。 */
+/* 浮层窗口只做「和浮层一样大」的一小块，不再全屏：
+ * 全屏透明窗口一旦可交互就会吞掉整个 App 的触摸，缩成小块后只有浮层这一片收触摸，
+ * 其余区域完全碰不到我们，宿主怎么点都不受影响。 */
 static void SDKPlace(CGFloat w, CGFloat h) {
-    if (gDragging || !gLabel) return;
+    if (gDragging || !gLabel || !gWindow) return;
     CGRect b = UIScreen.mainScreen.bounds;
     CGFloat cx = gPosX * b.size.width;
     CGFloat cy = gPosY * b.size.height;
     cx = MAX(w / 2.0 + 8.0, MIN(b.size.width - w / 2.0 - 8.0, cx));
     cy = MAX(h / 2.0 + 8.0, MIN(b.size.height - h / 2.0 - 8.0, cy));
-    gLabel.frame = CGRectMake(cx - w / 2.0, cy - h / 2.0, w, h);
+    gWindow.frame = CGRectMake(cx - w / 2.0, cy - h / 2.0, w, h);
+    gLabel.frame = CGRectMake(0, 0, w, h);
 }
 
 /* 在 App 沙箱里找插件写下的最新文稿缓存。
@@ -174,31 +180,55 @@ static void SDRender(void) {
     double dur = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
     double elapsed = SDNum(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
 
-    /* 宿主（ssts）根本不会写 PlaybackRate，取到的就是 0。之前把它当成 0 倍速，
-     * 自推出来的时间永远等于基准值 —— 于是文稿停在那儿不动，暂停时才跳到新位置。
-     * 这里改成：键不存在就按 1.0 倍速算；只有显式写了 0 才算暂停。 */
+    /* 截图实测：宿主在**起播时把 PlaybackRate 写成 0**，只有暂停/恢复之后才补成 1.0。
+     * 所以不能拿 rate 当唯一依据，依次看：playbackState → rate → elapsed 是否在动。 */
+    MPNowPlayingInfoPlaybackState ps = MPNowPlayingInfoCenter.defaultCenter.playbackState;
+    BOOL psKnown = (ps != MPNowPlayingInfoPlaybackStateUnknown);
     id rateObj = info[MPNowPlayingInfoPropertyPlaybackRate];
-    double rate = rateObj ? SDNum(rateObj) : 1.0;
     BOOL rateKnown = (rateObj != nil);
+    double rate = rateKnown ? SDNum(rateObj) : 0.0;
 
-    /* 校准基准。宿主在播放过程中不会持续刷新 elapsed（它只在暂停 / 拖动 / 换集时重推），
-     * 所以用「elapsed 的值变了」或「rate 变了」来判断有没有新数据；
-     * 不能按时间周期强行对表 —— 那会拿一个过期的 elapsed 把进度反复拉回原位。 */
-    if (dur > 0) gDur = dur;
     double now = CACurrentMediaTime();
-    BOOL fresh = (rate != gRate) || (fabs(elapsed - gLastElapsed) > 0.001);
+    BOOL eChanged = (fabs(elapsed - gLastElapsed) > 0.001);
+    if (eChanged) { gLastElapsed = elapsed; gLastElapsedAt = now; }
+
+    BOOL playing;
+    if (psKnown) {
+        playing = (ps == MPNowPlayingInfoPlaybackStatePlaying);
+    } else if (rateKnown && rate > 0.01) {
+        playing = YES;
+    } else {
+        /* 两个信号都没有：用「elapsed 在 20 秒内动过」当在播（播放时宿主约 10~15 秒推一次） */
+        playing = (now - gLastElapsedAt < 20.0) || eChanged;
+    }
+
+    /* 换集 / 换书：宿主会换 elapsed 与曲目标识。标识变了就立刻重扫缓存并重新对表，
+     * 解决「从最近播放切另一本书，文稿还停在上一本」。 */
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%.1f",
+                     SDStr(info[MPMediaItemPropertyTitle]),
+                     SDStr(info[MPMediaItemPropertyArtist]), dur];
+    if (![key isEqualToString:gTrackKey]) {
+        gTrackKey = key;
+        gForceScan = YES;
+        gLastElapsed = -1;         // 让下面的 fresh 判定成立
+        gBase = elapsed; gBaseAt = now;
+    }
+
+    /* 校准基准。宿主只在暂停 / 拖动 / 换集时重推 elapsed，
+     * 用「elapsed 变了」判断有没有新数据，不能按时间周期强行对表。 */
+    if (dur > 0) gDur = dur;
+    BOOL fresh = (rate != gRate) || eChanged;
     if (fresh) {
         double guess = SDCurrentTime();          /* 用旧基准推出的当前位置 */
         /* 明显落后的值说明宿主给的是陈旧数据，丢弃继续自推；
-         * 暂停（rate<=0）、前跳、以及基本吻合的更新都采纳。 */
-        if ((rateKnown && rate <= 0) || elapsed >= guess - 2.0) {
+         * 暂停、前跳、以及基本吻合的更新都采纳。 */
+        if (!playing || elapsed >= guess - 2.0) {
             gBase = elapsed;
             gBaseAt = now;
             gClockFixes++;
         }
-        gLastElapsed = elapsed;
     }
-    gRate = rate;
+    gRate = playing ? (rate > 0.01 ? rate : 1.0) : 0.0;
 
     double t = SDCurrentTime();
     CGRect b = UIScreen.mainScreen.bounds;
@@ -226,18 +256,19 @@ static void SDRender(void) {
     NSInteger idx = SDIndexAt(t);
     gCurIdx = idx;
     NSInteger cnt = (NSInteger)gLines.count;
-    NSInteger from = MAX(0, idx - 1), to = MIN(cnt - 1, idx + 1);
+    /* 显示 5 行（当前句 + 前后各 2 句），字号压小，一屏能读到的上下文更多 */
+    NSInteger from = MAX(0, idx - 2), to = MIN(cnt - 1, idx + 2);
 
     NSMutableAttributedString *as = [[NSMutableAttributedString alloc] init];
     for (NSInteger i = from; i <= to; i++) {
         BOOL cur = (i == idx);
         NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-        ps.lineSpacing = 5;
-        ps.paragraphSpacing = cur ? 6 : 2;
+        ps.lineSpacing = 4;
+        ps.paragraphSpacing = cur ? 5 : 1;
         ps.alignment = NSTextAlignmentLeft;
         NSDictionary *a = @{
-            NSFontAttributeName: cur ? [UIFont systemFontOfSize:23 weight:UIFontWeightBold]
-                                     : [UIFont systemFontOfSize:18 weight:UIFontWeightRegular],
+            NSFontAttributeName: cur ? [UIFont systemFontOfSize:19 weight:UIFontWeightBold]
+                                     : [UIFont systemFontOfSize:16 weight:UIFontWeightRegular],
             NSForegroundColorAttributeName: cur
                 ? [UIColor colorWithRed:1.0 green:0.78 blue:0.26 alpha:1.0]
                 : [UIColor colorWithWhite:1.0 alpha:0.42],
@@ -249,14 +280,17 @@ static void SDRender(void) {
             [as appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:a]];
         }
     }
-    /* 诊断模式下在底部加一行小字：t=自推位置 e=宿主给的 elapsed r=倍速
-     * fix=对表次数 行=当前行/总行。r 后面带「缺」表示宿主没写 PlaybackRate。 */
+    /* 诊断模式下在底部加一行小字：t=自推位置 e=宿主给的 elapsed r=倍速 ps=播放状态
+     * fix=对表次数 行=当前行/总行 缓存=文件名尾号（对不上就是读了别的集）。 */
     if (gAlwaysShow) {
-        NSString *dbg = [NSString stringWithFormat:@"\nt=%.1f  e=%.1f  r=%.2f%@  fix=%ld  %ld/%ld  %@",
-                         t, elapsed, rate, rateKnown ? @"" : @"(缺)", (long)gClockFixes,
-                         (long)(idx + 1), (long)cnt, [gCachePath lastPathComponent] ?: @"-"];
+        NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
+        if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
+        NSString *dbg = [NSString stringWithFormat:
+                         @"\nt=%.1f e=%.1f r=%.2f%@ ps=%ld 播放=%d fix=%ld %ld/%ld %@",
+                         t, elapsed, rate, rateKnown ? @"" : @"缺", (long)ps, (int)playing,
+                         (long)gClockFixes, (long)(idx + 1), (long)cnt, fn];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
-            NSFontAttributeName: [UIFont systemFontOfSize:11],
+            NSFontAttributeName: [UIFont systemFontOfSize:10],
             NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.55]
         }]];
     }
@@ -268,47 +302,36 @@ static void SDRender(void) {
     SDKPlace(maxW, fit.height);
 }
 
-/* 长按拖动。手势挂在**宿主**窗口上，浮层窗口自身完全不交互（否则会吞掉整个 App 的触摸）。
- * 起点落在浮层框内才开始拖，落在别处直接让手势失败，不干扰宿主自己的长按。 */
-static CGPoint gDragFrom = {0, 0};   // 起手点（屏幕坐标）
-static CGPoint gDragCenter0 = {0, 0}; // 起手时浮层中心
+/* 拖动：浮层窗口和浮层一样大，所以直接在窗口里 pan 就是在拖浮层。
+ * 不需要长按，按住就能拖 —— 手指落点本来就在浮层上，抢不到别人的触摸。 */
+static CGPoint gDragCenter0 = {0, 0};   // 起手时窗口中心
 
 @interface SDDragTarget : NSObject
 @end
 
 @implementation SDDragTarget
-- (void)sdDrag:(UILongPressGestureRecognizer *)g {
+- (void)sdPan:(UIPanGestureRecognizer *)g {
+    if (!gWindow) return;
     UIGestureRecognizerState st = g.state;
-    UIWindow *w = g.view.window;
-    if (!w || !gLabel) return;
-    CGPoint p = [g locationInView:w];   // 窗口全屏，等同屏幕坐标
-
     if (st == UIGestureRecognizerStateBegan) {
-        if (!CGRectContainsPoint(CGRectInset(gLabel.frame, -6, -6), p)) {
-            g.state = UIGestureRecognizerStateFailed;   // 没按在浮层上，别影响宿主
-            return;
-        }
         gDragging = YES;
-        gDragFrom = p;
-        gDragCenter0 = gLabel.center;
+        gDragCenter0 = gWindow.center;
         return;
     }
     if (st == UIGestureRecognizerStateChanged) {
-        if (!gDragging) return;
-        gLabel.center = CGPointMake(gDragCenter0.x + (p.x - gDragFrom.x),
-                                    gDragCenter0.y + (p.y - gDragFrom.y));
+        CGPoint d = [g translationInView:g.view];
+        gWindow.center = CGPointMake(gDragCenter0.x + d.x, gDragCenter0.y + d.y);
         return;
     }
     if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateCancelled) {
-        if (!gDragging) return;
         gDragging = NO;
         CGRect b = UIScreen.mainScreen.bounds;
-        gPosX = gLabel.center.x / MAX(1.0, b.size.width);
-        gPosY = gLabel.center.y / MAX(1.0, b.size.height);
+        gPosX = gWindow.center.x / MAX(1.0, b.size.width);
+        gPosY = gWindow.center.y / MAX(1.0, b.size.height);
         NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
         [u setDouble:gPosX forKey:@"sstsdocCx"];
         [u setDouble:gPosY forKey:@"sstsdocCy"];
-        SDRender();
+        SDRender();     // 收手后按新位置重摆（顺便触发边界夹取）
     }
 }
 @end
@@ -330,8 +353,6 @@ static SDDragTarget *gDragTarget = nil;
 @end
 
 static SDGestureTarget *gGestureTarget = nil;
-
-static BOOL gDragInstalled = NO;
 
 static void SDInstallGesture(void) {
     UIWindow *kw = nil;
@@ -357,27 +378,17 @@ static void SDInstallGesture(void) {
         t.cancelsTouchesInView = NO;      /* 不影响宿主原有手势识别 */
         [kw addGestureRecognizer:t];
     }
-
-    /* 单指长按：拖动浮层（浮层窗口自己不吃触摸，只能挂在这里） */
-    if (!gDragInstalled) {
-        if (!gDragTarget) gDragTarget = [SDDragTarget new];
-        UILongPressGestureRecognizer *lp =
-            [[UILongPressGestureRecognizer alloc] initWithTarget:gDragTarget action:@selector(sdDrag:)];
-        lp.minimumPressDuration = 0.40;
-        lp.numberOfTouchesRequired = 1;
-        lp.cancelsTouchesInView = NO;
-        [kw addGestureRecognizer:lp];
-        gDragInstalled = YES;
-    }
     gGestureDone = YES;
 }
 
 static void SDTick(void) {
-    /* 每 2 秒重扫一次：换集后插件会写新的 script_<itemId>.json。
-     * 路径变了、或同一路径但 mtime 变了才重新解析，避免反复读盘。 */
+    /* 每 1 秒重扫一次：换集后插件会写新的 script_<itemId>.json。
+     * 路径变了、mtime 变了、或宿主刚换了曲目（gForceScan）才重新解析。 */
     static double lastScan = 0;
     double now = CACurrentMediaTime();
-    if (now - lastScan > 2.0) {
+    if (now - lastScan > 1.0) {
+        BOOL force = gForceScan;
+        gForceScan = NO;
         lastScan = now;
         NSString *p = SDFindLatestScript();
         double mt = 0;
@@ -387,7 +398,7 @@ static void SDTick(void) {
         }
         if (!p) {
             if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; }
-        } else if (![p isEqualToString:gCachePath] || fabs(mt - gCacheMTime) > 0.5) {
+        } else if (force || ![p isEqualToString:gCachePath] || fabs(mt - gCacheMTime) > 0.05) {
             gCachePath = p;
             gCacheMTime = mt;
             SDLoadScript(p);
@@ -401,10 +412,12 @@ static void SDSetup(void) {
     if (gWindow) return;
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     gAlwaysShow = [ud boolForKey:@"sstsdocOverlayAlways"];
-    if ([ud objectForKey:@"sstsdocCy"]) {   // 上次拖动过的位置
+    /* 位置版本：老版本存的是「全屏窗口里的坐标」，语义变了，读到旧值就丢掉重来 */
+    if ([ud integerForKey:@"sstsdocPosVer"] >= 2 && [ud objectForKey:@"sstsdocCy"]) {
         gPosX = [ud doubleForKey:@"sstsdocCx"];
         gPosY = [ud doubleForKey:@"sstsdocCy"];
     }
+    [ud setInteger:2 forKey:@"sstsdocPosVer"];
 
     UIWindowScene *scene = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -423,17 +436,22 @@ static void SDSetup(void) {
     gWindow = [[UIWindow alloc] initWithWindowScene:scene];
     gWindow.windowLevel = UIWindowLevelNormal + 1;
     gWindow.backgroundColor = UIColor.clearColor;
-    /* 关键：整个浮层窗口必须完全不交互。全屏透明窗口一旦接收触摸，
-     * 宿主就再也拿不到事件（hitTest 返回 nil 不会让事件回落到下层窗口），
-     * 表现就是「浮层一出现，App 整个点不动」。拖动改由宿主窗口的手势代劳。 */
-    gWindow.userInteractionEnabled = NO;
+    /* 关键：窗口尺寸 = 浮层尺寸（在 SDKPlace 里同步）。
+     * 全屏透明窗口一旦可交互就会吞掉整个 App 的触摸，缩成一小块后只有浮层这一片收触摸，
+     * 其余区域根本碰不到我们。拖动就是在这个小窗口里 pan。 */
+    gWindow.userInteractionEnabled = YES;
 
     UIViewController *vc = [UIViewController new];
     UIView *root = [UIView new];
     root.frame = gWindow.bounds;
     root.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     root.backgroundColor = UIColor.clearColor;
-    root.userInteractionEnabled = NO;
+    root.userInteractionEnabled = YES;
+    if (!gDragTarget) gDragTarget = [SDDragTarget new];
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:gDragTarget action:@selector(sdPan:)];
+    pan.maximumNumberOfTouches = 1;
+    [root addGestureRecognizer:pan];
     vc.view = root;
     gWindow.rootViewController = vc;
     /* 一开始没有文稿就先不亮出来，等 SDTick 扫到 script_*.json 再显示 */
