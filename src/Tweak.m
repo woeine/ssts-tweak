@@ -33,6 +33,7 @@ static double gBadSince = 0;
  * 不依赖标题格式、时长、域名，任何字符串比对都做不到这么准。 */
 static BOOL gWaitScript = NO;
 static double gWaitAt = 0;
+static double gWaitWall = 0;   // 换曲时刻的墙钟（秒），与文稿文件 mtime 比
 static NSString *gSigTitle = nil;
 static NSString *gNowTitle = nil;   // 诊断用
 /* 没有任何播放器实例的起算时刻。App 重启后沙盒里的旧文稿还在，浮层会「无片而播」，
@@ -239,7 +240,13 @@ static void SDLoadScript(NSString *path) {
     if (![lines isKindOfClass:NSArray.class] || [lines count] == 0) { gLines = nil; return; }
     gLines = lines;
     gCurIdx = -1;
-    gWaitScript = NO;      /* 新稿到了，说明换曲后插件已经跟上 */
+    /* 关键：不能「解析成功」就认为插件跟上了。换曲后 SDTick 可能因为别的原因重解析同一份旧文件，
+     * 那样会把等稿状态清掉，等稿机制等于失效（实测切书后浮层一直挂着上一本）。
+     * 只有文件 mtime 晚于换曲时刻，才算是这一曲的新稿。留 0.5s 容差给文件系统的秒级时间戳。 */
+    NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
+    NSDate *md = attr[NSFileModificationDate];
+    double mt = md ? [md timeIntervalSince1970] : 0;
+    if (mt <= 0 || mt >= gWaitWall - 0.5) gWaitScript = NO;
 }
 
 /* 比对用：去空格和常见分隔符，免得「第1集 刚下刑场」和「第1集刚下刑场」被判成两集。 */
@@ -297,13 +304,12 @@ static double SDOverlap(NSString *a, NSString *b) {
 
 /* 判定这份文稿是否属于正在播的曲目。
  * 返回 1 匹配、-1 明确不是这一集（隐藏）、0 判不了（放行）。
- * 原则：证据够硬才返回 -1，判不了就放行（0），但「同一本书都播第 N 集」必须能分开。
- *   1) 时长是硬信号：两边都 >30s 时，差 ≤5s 是同一集、差 >5s 一定不是 —— 哪怕集号一样。
- *      不用 gDur 兜底 —— 那是上一集的时长，切源时用它会误判。
- *   2) 时长拿不到才看标题：集号都抽得到时，相同也要求标题有共同字（≥0.15），
- *      否则就是另一本书的第 N 集（实测两部不同的书都播第 4 集，撞号显示错稿）。
- *   3) 宿主只给书名（抽不到集号）→ 放行，别靠字符猜。
- *   4) 老稿没有 ep/dur → 放行，保持旧行为。 */
+ * 原则：集号能比就比集号，集号比不了才退回时长；都判不了就放行（0）。
+ *   1) 集号优先：两边都抽得到时，不同即不同（时长再接近也不认），相同则再要求标题有共同字。
+ *   2) 集号抽不到才看时长，门槛 ±3s —— 实测两部不同书的单集时长都接近 10 分钟，
+ *      ±5s 太松会让它们互相冒充。
+ *   3) 宿主只给书名 / 什么都没给 → 放行，剩下的事交给「换曲后 3 秒必须见到新稿」这条硬规则。
+ *   4) 老稿没有 ep/dur → 放行。 */
 static int SDScriptMatch(NSDictionary *info) {
     gScriptOv = -1;
     BOOL hasEp = (gScriptEp.length > 0);
@@ -312,24 +318,33 @@ static int SDScriptMatch(NSDictionary *info) {
 
     double nd = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
     BOOL durCmp = (sd > 30 && nd > 30);
-    /* 时长是硬信号：差 ≤5s 就是同一集，差 >5s 一定不是 —— 哪怕集号撞上了。
-     * 之前「集号相同就放行」导致两部不同的书都播第 4 集时显示错稿。 */
-    if (durCmp) return (fabs(sd - nd) <= 5.0) ? 1 : -1;
-
     NSString *now = SDStr(info[MPMediaItemPropertyTitle]);
-    if (!hasEp) return 0;                         /* 没有集名又没时长，判不了 */
-    if (!now.length) return 0;                    /* 拿不到标题，别猜 */
 
-    NSString *a = SDNorm(gScriptEp), *b = SDNorm(now);
-    double ov = SDOverlap(a, b);
-    gScriptOv = ov;
-    NSInteger ea = SDEpNum(a), eb = SDEpNum(b);
-
-    if (ea > 0 && eb > 0) {
-        /* 集号相同也要标题有共同字（≥0.15），否则就是另一本书的第 N 集 */
-        if (ea == eb) return (ov >= 0.15) ? 1 : -1;
-        return (ov >= 0.3) ? 1 : -1;
+    NSString *a = hasEp ? SDNorm(gScriptEp) : @"";
+    NSString *b = now.length ? SDNorm(now) : @"";
+    double ov = 0;
+    NSInteger ea = 0, eb = 0;
+    if (a.length && b.length) {
+        ov = SDOverlap(a, b);
+        gScriptOv = ov;
+        ea = SDEpNum(a);
+        eb = SDEpNum(b);
     }
+
+    /* ① 集号优先于时长。这是踩过的坑：宿主没给标题（实测 tt= 为空）时只剩时长一条判据，
+     *    「步步沦陷第4集」的 10 分钟和「我不是天才刑警第2集」的 10 分钟差不到 5 秒，
+     *    于是时长先返回「同一集」，集号 4≠2 根本没被检查 → 浮层挂着上一本书的稿。
+     *    只要两边都能抽到集号，就按集号定生死，时长不参与。 */
+    if (ea > 0 && eb > 0) {
+        if (ea != eb) return (ov >= 0.9) ? 2 : -1;   /* 集号不同：除非标题几乎一模一样 */
+        return (ov >= 0.15) ? 2 : -1;                /* 集号相同且有共同字 = 强证据 */
+    }
+
+    /* ② 判不出集号才退回时长，且门槛收紧到 ±3s（不同书的单集时长很容易都在 9~11 分钟） */
+    if (durCmp) return (fabs(sd - nd) <= 3.0) ? 1 : -1;
+
+    if (!hasEp) return 0;                         /* 没有集名又没时长，判不了 */
+    if (!b.length) return 0;                      /* 拿不到标题，别猜 */
     if (eb == 0) return 0;                        /* 现在只有书名：不敢靠字符判 */
     return (ov < 0.15) ? -1 : 1;
 }
@@ -429,7 +444,11 @@ static void SDRender(void) {
     gSigTitle = gNowTitle ?: @"";
 
     double nowT = CACurrentMediaTime();
-    if (trackChanged) { gWaitScript = YES; gWaitAt = nowT; }
+    if (trackChanged) {
+        gWaitScript = YES;
+        gWaitAt = nowT;
+        gWaitWall = [[NSDate date] timeIntervalSince1970];
+    }
 
     /* 一个播放器都没有：App 重启后没点播，沙盒里的旧稿不该继续走字幕。给 3 秒宽限，
      * 免得切集换 item 的那一下被误判。 */
@@ -439,13 +458,12 @@ static void SDRender(void) {
 
     /* ② 有文稿才谈归属；判不了就放行，只有证据够硬才藏（见 SDScriptMatch）。 */
     BOOL waited = (gWaitScript && nowT - gWaitAt >= 3.0);
-    if (waited) {
-        gScriptMatch = -1;
-    } else {
-        gScriptMatch = SDScriptMatch(info);
-    }
+    gScriptMatch = SDScriptMatch(info);       /* 2 强（集号+标题） / 1 弱 / 0 判不了 / -1 不同 */
+    /* ③ 换曲后 3 秒没等到新稿：除非集号+标题都确认是同一集，否则认定这份稿属于上一曲。
+     *    这是不依赖宿主标题格式的硬判据 —— 切到别的源永远不会有新稿，必然收起。 */
+    if (waited && gScriptMatch != 2) gScriptMatch = -1;
 
-    /* ③ 判成「不是这一集」后不立刻藏：同书切集时新文稿约 1 秒内到，立刻藏会闪一下。
+    /* ④ 判成「不是这一集」后不立刻藏：同书切集时新文稿约 1 秒内到，立刻藏会闪一下。
      *    已经等满 3 秒的（换曲没新稿）不用再等这 1.5 秒。 */
     if (gScriptMatch < 0) {
         if (gBadSince <= 0) gBadSince = nowT;
@@ -455,7 +473,7 @@ static void SDRender(void) {
     BOOL mismatch = (gScriptMatch < 0 && gBadSince > 0 &&
                      (waited || nowT - gBadSince >= 2.0));
 
-    /* 诊断模式（三指双击）不看这两条，永远显示，方便排查 */
+    /* 诊断模式（单指双击浮层开关）不看这几条，永远显示，方便排查 */
     if (!gAlwaysShow && (gLines.count == 0 || mismatch || noPlay)) {
         if (!gWindow.hidden) gWindow.hidden = YES;
         return;
@@ -489,8 +507,11 @@ static void SDRender(void) {
         gRate = playing ? 1.0 : 0.0;
         if (pl.rate > 0.01f) gRate = (double)pl.rate;
         gClockFixes = 0;                       /* 直读不需要对表 */
-        if (gPlayerItem && pl.currentItem && pl.currentItem != gPlayerItem) gForceScan = YES;
-        gPlayerItem = pl.currentItem;
+        /* 用自己的变量记录，绝不碰 gPlayerItem —— 那个归 SDRender 的换曲检测所有。
+         * 这里先赋值会让 SDRender 里的「item 变了」永远判不出来（踩过）。 */
+        static __weak AVPlayerItem *clockItem = nil;
+        if (clockItem && pl.currentItem && pl.currentItem != clockItem) gForceScan = YES;
+        clockItem = pl.currentItem;
     } else {
         /* 兜底：hook 也没抓到播放器时才用 nowPlayingInfo 推算。
          * 重要教训：宿主在播放中**几乎不刷新 elapsed**，只在暂停 / 拖动 / 换集时推一次。
@@ -589,11 +610,12 @@ static void SDRender(void) {
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         double bd = (gBadSince > 0) ? (CACurrentMediaTime() - gBadSince) : 0;
         NSString *tts = (gNowTitle.length > 12) ? [gNowTitle substringToIndex:12] : (gNowTitle ?: @"");
+        NSString *eps = (gScriptEp.length > 14) ? [gScriptEp substringToIndex:14] : (gScriptEp ?: @"无");
         NSString *dbg = [NSString stringWithFormat:
-                         @"\n%@t=%.1f pl=%d np=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d w=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@\ntt=%@",
+                         @"\n%@t=%.1f pl=%d np=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d w=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@\ntt=%@\nep=%@",
                          ah, t, (int)fromPlayer, (int)hasPlayer, gLead, gRate, (long)ps, (int)playing,
                          gScriptMatch, (int)gWaitScript, bd, gScriptOv, gScriptDur, dur,
-                         (long)(idx + 1), (long)cnt, fn, tts];
+                         (long)(idx + 1), (long)cnt, fn, tts, eps];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:10],
             NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.55]
