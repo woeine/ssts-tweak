@@ -182,8 +182,8 @@ static void SDRender(void) {
 
     /* 截图实测：宿主在**起播时把 PlaybackRate 写成 0**，只有暂停/恢复之后才补成 1.0。
      * 所以不能拿 rate 当唯一依据，依次看：playbackState → rate → elapsed 是否在动。 */
-    MPNowPlayingInfoPlaybackState ps = MPNowPlayingInfoCenter.defaultCenter.playbackState;
-    BOOL psKnown = (ps != MPNowPlayingInfoPlaybackStateUnknown);
+    MPNowPlayingPlaybackState ps = MPNowPlayingInfoCenter.defaultCenter.playbackState;
+    BOOL psKnown = (ps != MPNowPlayingPlaybackStateUnknown);
     id rateObj = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL rateKnown = (rateObj != nil);
     double rate = rateKnown ? SDNum(rateObj) : 0.0;
@@ -194,7 +194,7 @@ static void SDRender(void) {
 
     BOOL playing;
     if (psKnown) {
-        playing = (ps == MPNowPlayingInfoPlaybackStatePlaying);
+        playing = (ps == MPNowPlayingPlaybackStatePlaying);
     } else if (rateKnown && rate > 0.01) {
         playing = YES;
     } else {
@@ -262,17 +262,17 @@ static void SDRender(void) {
     NSMutableAttributedString *as = [[NSMutableAttributedString alloc] init];
     for (NSInteger i = from; i <= to; i++) {
         BOOL cur = (i == idx);
-        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-        ps.lineSpacing = 4;
-        ps.paragraphSpacing = cur ? 5 : 1;
-        ps.alignment = NSTextAlignmentLeft;
+        NSMutableParagraphStyle *pstyle = [[NSMutableParagraphStyle alloc] init];
+        pstyle.lineSpacing = 4;
+        pstyle.paragraphSpacing = cur ? 5 : 1;
+        pstyle.alignment = NSTextAlignmentLeft;
         NSDictionary *a = @{
             NSFontAttributeName: cur ? [UIFont systemFontOfSize:19 weight:UIFontWeightBold]
                                      : [UIFont systemFontOfSize:16 weight:UIFontWeightRegular],
             NSForegroundColorAttributeName: cur
                 ? [UIColor colorWithRed:1.0 green:0.78 blue:0.26 alpha:1.0]
                 : [UIColor colorWithWhite:1.0 alpha:0.42],
-            NSParagraphStyleAttributeName: ps
+            NSParagraphStyleAttributeName: pstyle
         };
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:SDStr(gLines[i][@"x"])
                                                                   attributes:a]];
