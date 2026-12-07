@@ -2,6 +2,7 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>
 
 /*
  * ssts 文稿浮层（自签 dylib，非越狱）
@@ -27,6 +28,12 @@ static NSString *gTrackKey = nil;  // 曲目标识（title|artist|dur），变�
 static BOOL gForceScan = NO;       // 换集/换书时立刻重扫缓存
 static NSInteger gCurIdx = -1;
 static NSInteger gClockFixes = 0;  // 对表次数（只在诊断模式下显示）
+
+/* 宿主播放器实例。nowPlayingInfo 靠不住（起播 rate 写 0、elapsed 不刷新），
+ * 唯一可信的地面真值是播放器自己的 currentTime，所以去视图树里把 AVPlayerLayer 找出来。
+ * 用弱引用：宿主换了播放器我们跟着换，不会把旧实例吊着不放。 */
+static __weak AVPlayer *gPlayer = nil;
+static __weak AVPlayerItem *gPlayerItem = nil;
 
 /* 显示策略：默认「没有文稿就彻底不显示」。三指双击切到常显诊断模式，
  * 状态写进 NSUserDefaults，杀掉 App 也保留。 */
@@ -165,6 +172,46 @@ static NSInteger SDIndexAt(double t) {
     return idx;
 }
 
+/* 在 layer 树里找 AVPlayerLayer。AVPlayerLayer 是公开类，player 是公开属性，
+ * 拿到的就是宿主真正在播的那个 AVPlayer —— 用它读 currentTime 不需要任何 hook。 */
+static void SDScanLayer(CALayer *layer, AVPlayer **out, int depth) {
+    if (!layer || *out || depth > 40) return;
+    if ([layer isKindOfClass:AVPlayerLayer.class]) {
+        AVPlayer *p = ((AVPlayerLayer *)layer).player;
+        if (p && p.currentItem) { *out = p; return; }
+    }
+    for (CALayer *sub in layer.sublayers) {
+        SDScanLayer(sub, out, depth + 1);
+        if (*out) return;
+    }
+}
+
+static AVPlayer *SDFindPlayer(void) {
+    if (gPlayer && gPlayer.currentItem) return gPlayer;
+    AVPlayer *found = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            SDScanLayer(w.layer, &found, 0);
+            if (found) break;
+        }
+        if (found) break;
+    }
+    if (found) gPlayer = found;
+    return found;
+}
+
+/* 播放器时间（秒）。找不到播放器返回 -1，调用方退回 nowPlayingInfo 推算。 */
+static double SDPlayerTime(BOOL *playing, AVPlayer **outPlayer) {
+    AVPlayer *p = SDFindPlayer();
+    if (!p) return -1;
+    if (outPlayer) *outPlayer = p;
+    double t = CMTimeGetSeconds(p.currentTime);
+    if (!isfinite(t) || t < 0) return -1;
+    if (playing) *playing = (p.rate > 0.01f);
+    return t;
+}
+
 static void SDRender(void) {
     if (!gLabel) return;
 
@@ -179,58 +226,63 @@ static void SDRender(void) {
     NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo ?: @{};
     double dur = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
     double elapsed = SDNum(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
-
-    /* 截图实测：宿主在**起播时把 PlaybackRate 写成 0**，只有暂停/恢复之后才补成 1.0。
-     * 所以不能拿 rate 当唯一依据，依次看：playbackState → rate → elapsed 是否在动。 */
-    MPNowPlayingPlaybackState ps = MPNowPlayingInfoCenter.defaultCenter.playbackState;
-    BOOL psKnown = (ps != MPNowPlayingPlaybackStateUnknown);
     id rateObj = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL rateKnown = (rateObj != nil);
-    double rate = rateKnown ? SDNum(rateObj) : 0.0;
+    double npRate = rateKnown ? SDNum(rateObj) : -1.0;
+    MPNowPlayingPlaybackState ps = MPNowPlayingInfoCenter.defaultCenter.playbackState;
+    if (dur > 0) gDur = dur;
 
     double now = CACurrentMediaTime();
     BOOL eChanged = (fabs(elapsed - gLastElapsed) > 0.001);
     if (eChanged) { gLastElapsed = elapsed; gLastElapsedAt = now; }
 
-    BOOL playing;
-    if (psKnown) {
-        playing = (ps == MPNowPlayingPlaybackStatePlaying);
-    } else if (rateKnown && rate > 0.01) {
-        playing = YES;
+    double t = 0;
+    BOOL playing = NO;
+    BOOL fromPlayer = NO;
+    AVPlayer *pl = nil;
+
+    /* 首选：直接读宿主播放器实例的 currentTime。
+     * nowPlayingInfo 这条路已经证伪 —— 宿主起播时把 PlaybackRate 写成 0，elapsed 又不刷新，
+     * 推算出来的时间恒等于基准，文稿冻在开头，暂停时才补对。 */
+    double pt = SDPlayerTime(&playing, &pl);
+    if (pt >= 0) {
+        fromPlayer = YES;
+        t = pt;
+        gRate = playing ? 1.0 : 0.0;
+        if (pl.rate > 0.01f) gRate = (double)pl.rate;
+        gClockFixes = 0;                       /* 直读不需要对表 */
+        if (gPlayerItem && pl.currentItem && pl.currentItem != gPlayerItem) gForceScan = YES;
+        gPlayerItem = pl.currentItem;
     } else {
-        /* 两个信号都没有：用「elapsed 在 20 秒内动过」当在播（播放时宿主约 10~15 秒推一次） */
-        playing = (now - gLastElapsedAt < 20.0) || eChanged;
-    }
-
-    /* 换集 / 换书：宿主会换 elapsed 与曲目标识。标识变了就立刻重扫缓存并重新对表，
-     * 解决「从最近播放切另一本书，文稿还停在上一本」。 */
-    NSString *key = [NSString stringWithFormat:@"%@|%@|%.1f",
-                     SDStr(info[MPMediaItemPropertyTitle]),
-                     SDStr(info[MPMediaItemPropertyArtist]), dur];
-    if (![key isEqualToString:gTrackKey]) {
-        gTrackKey = key;
-        gForceScan = YES;
-        gLastElapsed = -1;         // 让下面的 fresh 判定成立
-        gBase = elapsed; gBaseAt = now;
-    }
-
-    /* 校准基准。宿主只在暂停 / 拖动 / 换集时重推 elapsed，
-     * 用「elapsed 变了」判断有没有新数据，不能按时间周期强行对表。 */
-    if (dur > 0) gDur = dur;
-    BOOL fresh = (rate != gRate) || eChanged;
-    if (fresh) {
-        double guess = SDCurrentTime();          /* 用旧基准推出的当前位置 */
-        /* 明显落后的值说明宿主给的是陈旧数据，丢弃继续自推；
-         * 暂停、前跳、以及基本吻合的更新都采纳。 */
-        if (!playing || elapsed >= guess - 2.0) {
-            gBase = elapsed;
-            gBaseAt = now;
-            gClockFixes++;
+        /* 兜底：拿不到播放器（纯 AVAudioPlayer / FFmpeg 输出）才用 nowPlayingInfo 推算 */
+        BOOL psKnown = (ps != MPNowPlayingPlaybackStateUnknown);
+        if (psKnown) {
+            playing = (ps == MPNowPlayingPlaybackStatePlaying);
+        } else if (rateKnown && npRate > 0.01) {
+            playing = YES;
+        } else {
+            playing = (now - gLastElapsedAt < 20.0) || eChanged;
         }
-    }
-    gRate = playing ? (rate > 0.01 ? rate : 1.0) : 0.0;
 
-    double t = SDCurrentTime();
+        NSString *key = [NSString stringWithFormat:@"%@|%@|%.1f",
+                         SDStr(info[MPMediaItemPropertyTitle]),
+                         SDStr(info[MPMediaItemPropertyArtist]), dur];
+        if (![key isEqualToString:gTrackKey]) {
+            gTrackKey = key; gForceScan = YES;
+            gLastElapsed = -1;
+            gBase = elapsed; gBaseAt = now;
+        }
+
+        BOOL fresh = (npRate != gRate) || eChanged;
+        if (fresh) {
+            double guess = SDCurrentTime();
+            if (!playing || elapsed >= guess - 2.0) {
+                gBase = elapsed; gBaseAt = now; gClockFixes++;
+            }
+        }
+        gRate = playing ? (npRate > 0.01 ? npRate : 1.0) : 0.0;
+        t = SDCurrentTime();
+    }
     CGRect b = UIScreen.mainScreen.bounds;
     CGFloat maxW = b.size.width - 28;
 
@@ -239,8 +291,8 @@ static void SDRender(void) {
     if (gLines.count == 0) {
         NSString *msg = info.count ? @"等待文稿…" : @"等待播放信息…";
         if (gAlwaysShow) {
-            msg = [msg stringByAppendingFormat:@"\ne=%.1f  r=%.2f%@  fix=%ld  %lu 行  %@",
-                   elapsed, rate, rateKnown ? @"" : @"(缺)", (long)gClockFixes,
+            msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  %lu 行  %@",
+                   (int)fromPlayer, elapsed, gRate, rateKnown ? @"" : @"(缺)",
                    (unsigned long)gLines.count, [gCachePath lastPathComponent] ?: @"无缓存"];
         }
         gLabel.attributedText = [[NSAttributedString alloc] initWithString:msg attributes:@{
@@ -280,15 +332,16 @@ static void SDRender(void) {
             [as appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:a]];
         }
     }
-    /* 诊断模式下在底部加一行小字：t=自推位置 e=宿主给的 elapsed r=倍速 ps=播放状态
-     * fix=对表次数 行=当前行/总行 缓存=文件名尾号（对不上就是读了别的集）。 */
-    if (gAlwaysShow) {
+    /* 诊断行：t=时间(=播放器 currentTime) pl=1 表示读到了播放器实例 e=宿主 elapsed
+     * r=倍速 ps=播放状态 行=当前行/总行 文件=缓存文件名尾号。
+     * 拿不到播放器时**自动显示**，不用手势 —— 否则出问题时连证据都没有。 */
+    if (gAlwaysShow || !fromPlayer) {
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         NSString *dbg = [NSString stringWithFormat:
-                         @"\nt=%.1f e=%.1f r=%.2f%@ ps=%ld 播放=%d fix=%ld %ld/%ld %@",
-                         t, elapsed, rate, rateKnown ? @"" : @"缺", (long)ps, (int)playing,
-                         (long)gClockFixes, (long)(idx + 1), (long)cnt, fn];
+                         @"\nt=%.1f pl=%d r=%.2f e=%.1f ps=%ld 播放=%d %ld/%ld %@",
+                         t, (int)fromPlayer, gRate, elapsed, (long)ps, (int)playing,
+                         (long)(idx + 1), (long)cnt, fn];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:10],
             NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.55]
@@ -338,8 +391,8 @@ static CGPoint gDragCenter0 = {0, 0};   // 起手时窗口中心
 
 static SDDragTarget *gDragTarget = nil;
 
-/* 三指双击切换「常显诊断模式」。手势挂在宿主 keyWindow 上：
- * 浮层只有自己那一块吃触摸，其余全部点穿，所以这个手势和宿主操作不冲突。 */
+/* 双击浮层切换「常显诊断模式」。手势挂在**浮层自己的窗口**里 ——
+ * 之前挂在宿主 keyWindow 上，被 SwiftUI 的手势竞技场吃掉，三指双击完全没反应。 */
 @interface SDGestureTarget : NSObject
 @end
 
@@ -347,7 +400,7 @@ static SDDragTarget *gDragTarget = nil;
 - (void)sdToggle:(UITapGestureRecognizer *)g {
     gAlwaysShow = !gAlwaysShow;
     [NSUserDefaults.standardUserDefaults setBool:gAlwaysShow forKey:@"sstsdocOverlayAlways"];
-    if (gWindow) gWindow.hidden = (!gAlwaysShow && gLines.count == 0);
+    if (gWindow) gWindow.hidden = NO;
     SDRender();
 }
 @end
@@ -355,29 +408,15 @@ static SDDragTarget *gDragTarget = nil;
 static SDGestureTarget *gGestureTarget = nil;
 
 static void SDInstallGesture(void) {
-    UIWindow *kw = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.isKeyWindow) { kw = w; break; }
-    }
-    if (!kw) return;
-
-    /* 三指双击：切常显诊断模式 */
-    BOOL hasTap = NO;
-    for (UIGestureRecognizer *gr in kw.gestureRecognizers) {
-        if ([gr isKindOfClass:UITapGestureRecognizer.class]) {
-            UITapGestureRecognizer *t = (UITapGestureRecognizer *)gr;
-            if (t.numberOfTouchesRequired == 3 && t.numberOfTapsRequired == 2) { hasTap = YES; break; }
-        }
-    }
-    if (!hasTap) {
-        if (!gGestureTarget) gGestureTarget = [SDGestureTarget new];
-        UITapGestureRecognizer *t = [[UITapGestureRecognizer alloc] initWithTarget:gGestureTarget
-                                                                          action:@selector(sdToggle:)];
-        t.numberOfTouchesRequired = 3;
-        t.numberOfTapsRequired = 2;
-        t.cancelsTouchesInView = NO;      /* 不影响宿主原有手势识别 */
-        [kw addGestureRecognizer:t];
-    }
+    UIView *root = gWindow.rootViewController.view;
+    if (!root) return;
+    if (!gGestureTarget) gGestureTarget = [SDGestureTarget new];
+    UITapGestureRecognizer *t = [[UITapGestureRecognizer alloc] initWithTarget:gGestureTarget
+                                                                      action:@selector(sdToggle:)];
+    t.numberOfTapsRequired = 2;
+    t.numberOfTouchesRequired = 1;
+    t.cancelsTouchesInView = NO;
+    [root addGestureRecognizer:t];
     gGestureDone = YES;
 }
 
@@ -461,7 +500,7 @@ static void SDSetup(void) {
     gLabel.numberOfLines = 0;
     gLabel.font = [UIFont systemFontOfSize:20];
     gLabel.textColor = UIColor.whiteColor;
-    gLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    gLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.82];
     gLabel.layer.cornerRadius = 14;
     gLabel.clipsToBounds = YES;
     gLabel.textAlignment = NSTextAlignmentLeft;
