@@ -31,6 +31,11 @@ static BOOL gAlwaysShow = NO;
 static BOOL gGestureDone = NO;
 static double gCacheMTime = 0;
 
+/* 浮层位置（归一化中心点，0~1）。长按拖动后写进 NSUserDefaults，重启也保留。 */
+static CGFloat gPosX = 0.5;
+static CGFloat gPosY = 0.58;
+static BOOL gDragging = NO;
+
 /* 带内边距的 UILabel：直接给 UILabel 设背景色时文字会贴边，圆角也不好看。
  * UIEdgeInsets 是 4 个独立标量，必须平铺写，用 {{a,b},{c,d}} 会被当成两个标量
  * 的越界初始化，只有 top/left 生效，左右边距会变成 0。 */
@@ -57,6 +62,18 @@ static const UIEdgeInsets kSDPad = {14.0, 18.0, 16.0, 18.0};   /* top, left, bot
 }
 @end
 
+/* 浮层窗口的根视图：空白处 hitTest 返回 nil，事件直接落到下面的宿主窗口，
+ * 只有浮层本身那一块吃触摸（长按拖动要用）。这样既不影响播放按钮，又能拖动。 */
+@interface SDPassView : UIView
+@end
+
+@implementation SDPassView
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+    UIView *v = [super hitTest:p withEvent:e];
+    return (v == self) ? nil : v;
+}
+@end
+
 static NSString *SDStr(id v) {
     if (!v) return @"";
     if ([v isKindOfClass:NSString.class]) return (NSString *)v;
@@ -69,6 +86,17 @@ static double SDNum(id v) {
     if ([v isKindOfClass:NSNumber.class]) return [(NSNumber *)v doubleValue];
     if ([v isKindOfClass:NSString.class]) return [(NSString *)v doubleValue];
     return 0;
+}
+
+/* 按归一化中心点摆浮层。拖动过程中不重摆 —— 否则每 0.5 秒一次的渲染会把它拽回去。 */
+static void SDKPlace(CGFloat w, CGFloat h) {
+    if (gDragging || !gLabel) return;
+    CGRect b = UIScreen.mainScreen.bounds;
+    CGFloat cx = gPosX * b.size.width;
+    CGFloat cy = gPosY * b.size.height;
+    cx = MAX(w / 2.0 + 8.0, MIN(b.size.width - w / 2.0 - 8.0, cx));
+    cy = MAX(h / 2.0 + 8.0, MIN(b.size.height - h / 2.0 - 8.0, cy));
+    gLabel.frame = CGRectMake(cx - w / 2.0, cy - h / 2.0, w, h);
 }
 
 /* 在 App 沙箱里找插件写下的最新文稿缓存。
@@ -194,7 +222,7 @@ static void SDRender(void) {
         }];
         CGSize f0 = [gLabel sizeThatFits:CGSizeMake(maxW, CGFLOAT_MAX)];
         CGFloat w0 = MIN(maxW, f0.width);
-        gLabel.frame = CGRectMake((b.size.width - w0) / 2.0, b.size.height * 0.58, w0, f0.height);
+        SDKPlace(w0, f0.height);
         return;
     }
 
@@ -229,12 +257,40 @@ static void SDRender(void) {
     /* 宽度固定成 maxW 再量高度：如果按 fit.width 收窄，文字会按更窄的宽度重排，
      * 行数变多、高度算少，最后一句会被裁掉。 */
     CGSize fit = [gLabel sizeThatFits:CGSizeMake(maxW, CGFLOAT_MAX)];
-    gLabel.frame = CGRectMake((b.size.width - maxW) / 2.0, b.size.height * 0.58,
-                              maxW, fit.height);
+    SDKPlace(maxW, fit.height);
 }
 
-/* 三指双击切换「常显诊断模式」。浮层本身 userInteractionEnabled=NO（绝不挡宿主按钮），
- * 所以手势挂在宿主的 keyWindow 上；三指双击跟宿主自身的操作几乎不会冲突。 */
+/* 长按浮层拖动。只动浮层自己那一块，浮层以外的区域照旧点穿给宿主。 */
+@interface SDDragTarget : NSObject
+@end
+
+@implementation SDDragTarget
+- (void)sdDrag:(UILongPressGestureRecognizer *)g {
+    UIView *v = g.view;
+    UIView *sup = v.superview;
+    if (!v || !sup) return;
+    UIGestureRecognizerState st = g.state;
+    if (st == UIGestureRecognizerStateBegan || st == UIGestureRecognizerStateChanged) {
+        gDragging = YES;
+        CGPoint p = [g locationInView:sup];
+        v.center = p;
+        CGRect b = UIScreen.mainScreen.bounds;
+        gPosX = p.x / MAX(1.0, b.size.width);
+        gPosY = p.y / MAX(1.0, b.size.height);
+    } else if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateCancelled) {
+        gDragging = NO;
+        NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
+        [u setDouble:gPosX forKey:@"sstsdocCx"];
+        [u setDouble:gPosY forKey:@"sstsdocCy"];
+        SDRender();
+    }
+}
+@end
+
+static SDDragTarget *gDragTarget = nil;
+
+/* 三指双击切换「常显诊断模式」。手势挂在宿主 keyWindow 上：
+ * 浮层只有自己那一块吃触摸，其余全部点穿，所以这个手势和宿主操作不冲突。 */
 @interface SDGestureTarget : NSObject
 @end
 
@@ -301,7 +357,12 @@ static void SDTick(void) {
 
 static void SDSetup(void) {
     if (gWindow) return;
-    gAlwaysShow = [NSUserDefaults.standardUserDefaults boolForKey:@"sstsdocOverlayAlways"];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    gAlwaysShow = [ud boolForKey:@"sstsdocOverlayAlways"];
+    if ([ud objectForKey:@"sstsdocCy"]) {   // 上次拖动过的位置
+        gPosX = [ud doubleForKey:@"sstsdocCx"];
+        gPosY = [ud doubleForKey:@"sstsdocCy"];
+    }
 
     UIWindowScene *scene = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -320,11 +381,12 @@ static void SDSetup(void) {
     gWindow = [[UIWindow alloc] initWithWindowScene:scene];
     gWindow.windowLevel = UIWindowLevelNormal + 1;
     gWindow.backgroundColor = UIColor.clearColor;
-    gWindow.userInteractionEnabled = NO;    // 窗口本身也不吃触摸，事件直接落到宿主窗口
+    gWindow.userInteractionEnabled = YES;   // 窗口要能收触摸（长按拖动），但根视图只放行浮层自己
 
     UIViewController *vc = [UIViewController new];
-    vc.view.backgroundColor = UIColor.clearColor;
-    vc.view.userInteractionEnabled = NO;   // 整个浮层不吃触摸，事件穿透到宿主
+    SDPassView *root = [SDPassView new];    // 空白处 hitTest 返回 nil，事件穿透到宿主
+    root.backgroundColor = UIColor.clearColor;
+    vc.view = root;
     gWindow.rootViewController = vc;
     /* 一开始没有文稿就先不亮出来，等 SDTick 扫到 script_*.json 再显示 */
     gWindow.hidden = (gLines.count == 0 && !gAlwaysShow);
@@ -338,6 +400,13 @@ static void SDSetup(void) {
     gLabel.clipsToBounds = YES;
     gLabel.textAlignment = NSTextAlignmentLeft;
     gLabel.text = @"文稿浮层已挂载";
+    gLabel.userInteractionEnabled = YES;   // 只有这一块吃触摸，用来长按拖动
+    if (!gDragTarget) gDragTarget = [SDDragTarget new];
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:gDragTarget action:@selector(sdDrag:)];
+    lp.minimumPressDuration = 0.30;
+    lp.cancelsTouchesInView = NO;
+    [gLabel addGestureRecognizer:lp];
     [vc.view addSubview:gLabel];
 
     gTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
