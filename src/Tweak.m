@@ -46,6 +46,11 @@ static CGFloat gPosX = 0.5;
 static CGFloat gPosY = 0.50;   // 默认摆在屏幕中线偏上，别压住下面那排播放按钮
 static BOOL gDragging = NO;
 
+/* 文稿提前量（秒）。ASR 的 start_time 是「这句开始发声中」的时刻，
+ * 但人眼希望「马上要读到」就先亮起来，所以通常要往前推一点。
+ * 双指在浮层上上下滑可调（±0.1s/次），会写进 NSUserDefaults，不用重新出包。 */
+static double gLead = 0.35;
+
 /* 带内边距的 UILabel：直接给 UILabel 设背景色时文字会贴边，圆角也不好看。
  * UIEdgeInsets 是 4 个独立标量，必须平铺写，用 {{a,b},{c,d}} 会被当成两个标量
  * 的越界初始化，只有 top/left 生效，左右边距会变成 0。 */
@@ -305,7 +310,7 @@ static void SDRender(void) {
         return;
     }
 
-    NSInteger idx = SDIndexAt(t);
+    NSInteger idx = SDIndexAt(t + gLead);
     gCurIdx = idx;
     NSInteger cnt = (NSInteger)gLines.count;
     /* 显示 5 行（当前句 + 前后各 2 句），字号压小，一屏能读到的上下文更多 */
@@ -339,8 +344,8 @@ static void SDRender(void) {
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         NSString *dbg = [NSString stringWithFormat:
-                         @"\nt=%.1f pl=%d r=%.2f e=%.1f ps=%ld 播放=%d %ld/%ld %@",
-                         t, (int)fromPlayer, gRate, elapsed, (long)ps, (int)playing,
+                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d %ld/%ld %@",
+                         t, (int)fromPlayer, gLead, gRate, (long)ps, (int)playing,
                          (long)(idx + 1), (long)cnt, fn];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:10],
@@ -358,6 +363,7 @@ static void SDRender(void) {
 /* 拖动：浮层窗口和浮层一样大，所以直接在窗口里 pan 就是在拖浮层。
  * 不需要长按，按住就能拖 —— 手指落点本来就在浮层上，抢不到别人的触摸。 */
 static CGPoint gDragCenter0 = {0, 0};   // 起手时窗口中心
+static double gDragLead0 = 0;           // 起手时的提前量
 
 @interface SDDragTarget : NSObject
 @end
@@ -385,6 +391,27 @@ static CGPoint gDragCenter0 = {0, 0};   // 起手时窗口中心
         [u setDouble:gPosX forKey:@"sstsdocCx"];
         [u setDouble:gPosY forKey:@"sstsdocCy"];
         SDRender();     // 收手后按新位置重摆（顺便触发边界夹取）
+    }
+}
+
+/* 双指上下滑：调文稿提前量。不用重新出包就能把「文稿和声音」对齐 ——
+ * 每滑 30 点算 0.1 秒，范围 -1.0 ~ +3.0。调完会写 NSUserDefaults 并在诊断行显示。 */
+- (void)sdLead:(UIPanGestureRecognizer *)g {
+    UIGestureRecognizerState st = g.state;
+    if (st == UIGestureRecognizerStateBegan) {
+        gDragLead0 = gLead;
+        return;
+    }
+    if (st == UIGestureRecognizerStateChanged) {
+        CGPoint d = [g translationInView:g.view];
+        double v = gDragLead0 - d.y / 300.0;     /* 往上滑 = 提前更多 */
+        gLead = MAX(-1.0, MIN(3.0, v));
+        SDRender();
+        return;
+    }
+    if (st == UIGestureRecognizerStateEnded || st == UIGestureRecognizerStateCancelled) {
+        [NSUserDefaults.standardUserDefaults setDouble:gLead forKey:@"sstsdocLead"];
+        SDRender();
     }
 }
 @end
@@ -456,6 +483,7 @@ static void SDSetup(void) {
         gPosX = [ud doubleForKey:@"sstsdocCx"];
         gPosY = [ud doubleForKey:@"sstsdocCy"];
     }
+    if ([ud objectForKey:@"sstsdocLead"]) gLead = [ud doubleForKey:@"sstsdocLead"];
     [ud setInteger:2 forKey:@"sstsdocPosVer"];
 
     UIWindowScene *scene = nil;
@@ -491,6 +519,13 @@ static void SDSetup(void) {
         [[UIPanGestureRecognizer alloc] initWithTarget:gDragTarget action:@selector(sdPan:)];
     pan.maximumNumberOfTouches = 1;
     [root addGestureRecognizer:pan];
+
+    /* 双指上下滑 = 调提前量（单指拖位置，双指调同步，互不干扰） */
+    UIPanGestureRecognizer *lead =
+        [[UIPanGestureRecognizer alloc] initWithTarget:gDragTarget action:@selector(sdLead:)];
+    lead.minimumNumberOfTouches = 2;
+    lead.maximumNumberOfTouches = 2;
+    [root addGestureRecognizer:lead];
     vc.view = root;
     gWindow.rootViewController = vc;
     /* 一开始没有文稿就先不亮出来，等 SDTick 扫到 script_*.json 再显示 */
@@ -507,7 +542,8 @@ static void SDSetup(void) {
     gLabel.text = @"文稿浮层已挂载";
     [vc.view addSubview:gLabel];
 
-    gTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+    /* 0.2 秒刷新：0.5 秒的节拍最多会晚半句，切句看起来就是「慢半拍」 */
+    gTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *t) {
         SDTick();
     }];
     [[NSRunLoop mainRunLoop] addTimer:gTimer forMode:NSRunLoopCommonModes];
