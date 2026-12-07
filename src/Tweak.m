@@ -18,6 +18,10 @@ static UILabel *gLabel = nil;
 static NSTimer *gTimer = nil;
 static NSArray<NSDictionary *> *gLines = nil;   // @[@{@"t": ms, @"x": text}]
 static NSString *gCachePath = nil;
+/* 文稿自带的章节标题（插件写进去的 ep）。用来判断「这份文稿是不是正在播的这一集」：
+ * 以前切到别的源/别的书，旧文稿还挂在浮层上；现在比对 nowPlayingInfo.title，对不上就收起来。 */
+static NSString *gScriptEp = nil;
+static int gScriptMatch = 0;    // 1 匹配 / 0 无法判定（放行） / -1 明确不匹配（隐藏）
 
 static double gBase = 0;        // 上次采到的播放位置（秒）
 static double gBaseAt = 0;      // 采集时刻（CACurrentMediaTime）
@@ -208,15 +212,70 @@ static NSString *SDFindLatestScript(void) {
 }
 
 static void SDLoadScript(NSString *path) {
-    if (!path) { gLines = nil; return; }
+    if (!path) { gLines = nil; gScriptEp = nil; return; }
     NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) { gLines = nil; return; }
+    if (!data) { gLines = nil; gScriptEp = nil; return; }
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if (![obj isKindOfClass:NSDictionary.class]) { gLines = nil; return; }
+    if (![obj isKindOfClass:NSDictionary.class]) { gLines = nil; gScriptEp = nil; return; }
+    gScriptEp = SDStr(((NSDictionary *)obj)[@"ep"]);
+    if (!gScriptEp.length) gScriptEp = SDStr(((NSDictionary *)obj)[@"title"]);
     id lines = ((NSDictionary *)obj)[@"lines"];
     if (![lines isKindOfClass:NSArray.class] || [lines count] == 0) { gLines = nil; return; }
     gLines = lines;
     gCurIdx = -1;
+}
+
+/* 文稿/曲目比对用：去空白与常见分隔符，避免「第1集 刚下刑场」和「第1集刚下刑场」这种
+ * 空格差异被判成两本不同的书。 */
+static NSString *SDNorm(NSString *s) {
+    if (!s.length) return @"";
+    NSMutableString *m = [NSMutableString stringWithString:s];
+    for (NSString *j in @[@" ", @"\u3000", @"\n", @"\t", @"·", @"-", @"—", @"_", @"|"]) {
+        [m replaceOccurrencesOfString:j withString:@"" options:0 range:NSMakeRange(0, m.length)];
+    }
+    return m;
+}
+
+/* 抽「第 N 集/章/回/节/话/期」里的 N，抽不到返回 0。集号是最硬的判据：
+ * 同一本书切集、跨源撞集名，全靠它区分。 */
+static NSInteger SDEpNum(NSString *s) {
+    if (!s.length) return 0;
+    static NSRegularExpression *re = nil;
+    if (!re) {
+        re = [NSRegularExpression regularExpressionWithPattern:@"第\\s*(\\d+)\\s*[集章回节话期]"
+                                                       options:0 error:NULL];
+    }
+    NSTextCheckingResult *m = [re firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    if (!m || m.numberOfRanges < 2) return 0;
+    return [s substringWithRange:[m rangeAtIndex:1]].integerValue;
+}
+
+static BOOL SDTitleRelated(NSString *a, NSString *b) {
+    if (!a.length || !b.length) return YES;         // 缺一边就算「分不出来」，别误伤
+    if ([a isEqualToString:b]) return YES;
+    if ([a rangeOfString:b].location != NSNotFound) return YES;
+    if ([b rangeOfString:a].location != NSNotFound) return YES;
+    return NO;
+}
+
+/* 判定当前文稿是否属于正在播的曲目。
+ * 返回 1 匹配、-1 明确不匹配、0 信息不足（保守放行）。
+ * 规则：
+ *   - 两边都有集号：集号不同 → 不匹配；集号相同再看标题是否相关（挡跨源撞集号）。
+ *   - 只有文稿有集号、当前标题没集号 → 当前可能只给了书名，判不了，放行。
+ *   - 老文稿没有 ep 字段 → 放行（保持旧行为）。 */
+static int SDScriptMatch(NSDictionary *info) {
+    if (!gScriptEp.length) return 0;
+    NSString *now = SDStr(info[MPMediaItemPropertyTitle]);
+    if (!now.length) return 0;
+    NSString *a = SDNorm(gScriptEp), *b = SDNorm(now);
+    NSInteger ea = SDEpNum(a), eb = SDEpNum(b);
+    if (ea > 0 && eb > 0) {
+        if (ea != eb) return -1;
+        return SDTitleRelated(a, b) ? 1 : -1;
+    }
+    if (eb == 0) return 0;
+    return SDTitleRelated(a, b) ? 1 : -1;
 }
 
 /* 当前播放位置：nowPlayingInfo 只在状态变化时刷新，暂停时不走，
@@ -293,15 +352,23 @@ static double SDPlayerTime(BOOL *playing, AVPlayer **outPlayer) {
 static void SDRender(void) {
     if (!gLabel) return;
 
+    NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo ?: @{};
+    /* 文稿和当前曲目对不上就当作没有文稿：切到别的源（喜马/云听）或换一本书时，
+     * 没有插件会写新的 script_current.json，旧文稿会一直挂在浮层上。 */
+    gScriptMatch = SDScriptMatch(info);
+
     /* 没有文稿就彻底隐藏：不占位、不显示「未就绪」，平时完全看不到这个浮层。
      * 三指双击可切到常显诊断模式（那时没文稿也显示，方便排查）。 */
     if (gLines.count == 0 && !gAlwaysShow) {
         if (!gWindow.hidden) gWindow.hidden = YES;
         return;
     }
+    if (gScriptMatch < 0 && !gAlwaysShow) {
+        if (!gWindow.hidden) gWindow.hidden = YES;
+        return;
+    }
     if (gWindow.hidden) gWindow.hidden = NO;
 
-    NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo ?: @{};
     double dur = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
     double elapsed = SDNum(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
     id rateObj = info[MPNowPlayingInfoPropertyPlaybackRate];
@@ -375,9 +442,10 @@ static void SDRender(void) {
     if (gLines.count == 0) {
         NSString *msg = info.count ? @"等待文稿…" : @"等待播放信息…";
         if (gAlwaysShow) {
-            msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  %lu 行  %@",
+            msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  m=%d  %lu 行  %@\nep=%@",
                    (int)fromPlayer, elapsed, gRate, rateKnown ? @"" : @"(缺)",
-                   (unsigned long)gLines.count, [gCachePath lastPathComponent] ?: @"无缓存"];
+                   gScriptMatch, (unsigned long)gLines.count,
+                   [gCachePath lastPathComponent] ?: @"无缓存", gScriptEp ?: @"无"];
         }
         gLabel.attributedText = [[NSAttributedString alloc] initWithString:msg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightMedium],
@@ -423,9 +491,9 @@ static void SDRender(void) {
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         NSString *dbg = [NSString stringWithFormat:
-                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d %ld/%ld %@",
+                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d %ld/%ld %@",
                          t, (int)fromPlayer, gLead, gRate, (long)ps, (int)playing,
-                         (long)(idx + 1), (long)cnt, fn];
+                         gScriptMatch, (long)(idx + 1), (long)cnt, fn];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:10],
             NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.55]
@@ -526,10 +594,75 @@ static void SDInstallGesture(void) {
     gGestureDone = YES;
 }
 
+/* 插件给每一集写一份 script_<itemId>.json（外加一份 script_current.json）。
+ * 一本几百集的书就会堆出上千个小文件、几十 MB，沙盒里没人清。
+ * 插件侧没有 list/delete 接口，所以只能由浮层顺手清：按 mtime 保留最近 150 份、
+ * 总量不超过 24MB，多出来的直接删。删掉不影响播放 —— 插件下次播到那一集会重新抓（约 1 秒）。 */
+static const NSInteger kSDKeepFiles = 150;
+static const long long kSDKeepBytes = 24LL * 1024 * 1024;
+
+static void SDTrimCache(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *home = NSHomeDirectory();
+    NSMutableArray<NSString *> *stack = [NSMutableArray array];
+    for (NSString *sub in @[@"Documents", @"Library", @"tmp"]) {
+        NSString *p = [home stringByAppendingPathComponent:sub];
+        if ([fm fileExistsAtPath:p]) [stack addObject:p];
+    }
+    NSMutableArray<NSDictionary *> *found = [NSMutableArray array];
+    int guard = 0;
+    while (stack.count && guard++ < 3000) {
+        NSString *dir = stack.lastObject;
+        [stack removeLastObject];
+        for (NSString *it in [fm contentsOfDirectoryAtPath:dir error:NULL]) {
+            if ([it hasPrefix:@"."]) continue;
+            NSString *full = [dir stringByAppendingPathComponent:it];
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:full isDirectory:&isDir]) continue;
+            if (isDir) {
+                if ([it isEqualToString:@"lite_new_player_cache"]) continue;
+                if ([it isEqualToString:@"com.apple.nsurlsessiond"]) continue;
+                if (full.pathComponents.count < 12) [stack addObject:full];
+                continue;
+            }
+            /* 只动我们自己的文稿副本：script_<id>.json，绝不碰 current */
+            if (![it hasPrefix:@"script_"] || ![it hasSuffix:@".json"]) continue;
+            if ([it isEqualToString:@"script_current.json"]) continue;
+            NSDictionary *attr = [fm attributesOfItemAtPath:full error:NULL];
+            NSDate *d = attr[NSFileModificationDate];
+            if (!d) continue;
+            [found addObject:@{@"p": full, @"d": d,
+                               @"s": @([(NSNumber *)attr[NSFileSize] longLongValue])}];
+        }
+    }
+    if ((NSInteger)found.count <= kSDKeepFiles) {
+        long long total = 0;
+        for (NSDictionary *f in found) total += [(NSNumber *)f[@"s"] longLongValue];
+        if (total <= kSDKeepBytes) return;
+    }
+    [found sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+        return [(NSDate *)y[@"d"] compare:(NSDate *)x[@"d"]];      /* 新的排前面 */
+    }];
+    NSInteger keep = 0, removed = 0;
+    long long kept = 0;
+    for (NSDictionary *f in found) {
+        long long sz = [(NSNumber *)f[@"s"] longLongValue];
+        if (keep < kSDKeepFiles && kept + sz <= kSDKeepBytes) {
+            keep++; kept += sz; continue;
+        }
+        if ([fm removeItemAtPath:f[@"p"] error:NULL]) removed++;
+    }
+    if (removed) {
+        NSLog(@"[sstsdoc] 清理旧文稿 %ld 份，保留 %ld 份 / %.1f MB",
+              (long)removed, (long)keep, kept / 1048576.0);
+    }
+}
+
 static void SDTick(void) {
     /* 每 1 秒重扫一次：换集后插件会写新的 script_<itemId>.json。
      * 路径变了、mtime 变了、或宿主刚换了曲目（gForceScan）才重新解析。 */
     static double lastScan = 0;
+    static int trimTick = 0;
     double now = CACurrentMediaTime();
     if (now - lastScan > 1.0) {
         BOOL force = gForceScan;
@@ -542,11 +675,17 @@ static void SDTick(void) {
             if (d) mt = d.timeIntervalSince1970;
         }
         if (!p) {
-            if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; }
+            if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; gScriptEp = nil; }
         } else if (force || ![p isEqualToString:gCachePath] || fabs(mt - gCacheMTime) > 0.05) {
             gCachePath = p;
             gCacheMTime = mt;
             SDLoadScript(p);
+        }
+        /* 启动 10 秒后先清一次，之后每 60 秒一次（遍历沙盒要几百毫秒，别太频繁） */
+        trimTick++;
+        if (trimTick == 10 || trimTick >= 70) {
+            if (trimTick >= 70) trimTick = 0;
+            SDTrimCache();
         }
     }
     if (!gGestureDone) SDInstallGesture();
