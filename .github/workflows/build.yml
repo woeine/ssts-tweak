@@ -27,6 +27,7 @@ jobs:
             -miphoneos-version-min=15.0 -isysroot "$SDK" \
             -framework UIKit -framework MediaPlayer -framework Foundation \
             -framework QuartzCore -framework CoreGraphics -framework AVFoundation \
+            -framework CoreMedia \
             -install_name @executable_path/Frameworks/libsstsdoc.dylib \
             -o libsstsdoc.dylib src/Tweak.m
           lipo -info libsstsdoc.dylib
