@@ -1,0 +1,5 @@
+dist/
+*.ipa
+*.dylib
+work/
+work_clone/

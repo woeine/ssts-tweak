@@ -1,0 +1,95 @@
+name: Build dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+            -miphoneos-version-min=15.0 -isysroot "$SDK" \
+            -framework UIKit -framework MediaPlayer -framework Foundation \
+            -install_name @executable_path/Frameworks/libsstsdoc.dylib \
+            -o libsstsdoc.dylib src/Tweak.m
+          lipo -info libsstsdoc.dylib
+          ls -l libsstsdoc.dylib
+
+      - name: Fetch IPA
+        run: |
+          set -euo pipefail
+          curl -L --retry 4 --retry-all-errors -o base.ipa \
+            https://github.com/whykang/ssts--Android/releases/download/v5.8/ssts-ios-5.8.1-unsigned.ipa
+          ls -l base.ipa
+
+      - name: Inject dylib
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/tyilo/insert_dylib
+          clang -o ./insert_dylib_bin ./insert_dylib/insert_dylib/main.c
+          rm -rf work && mkdir work
+          cd work
+          unzip -q ../base.ipa
+          APP="Payload/ssts.app"
+          mkdir -p "$APP/Frameworks"
+          cp ../libsstsdoc.dylib "$APP/Frameworks/"
+          ../insert_dylib_bin --inplace --weak \
+            @executable_path/Frameworks/libsstsdoc.dylib "$APP/ssts"
+          otool -L "$APP/ssts" | grep -i sstsdoc || true
+
+      # 改包名做共存版：与原版 com.wang.ssts 不冲突，可同时安装
+      # （IPA 内无 App Group / URL Scheme / 硬编码 bundle id，改包名不会互相干扰）
+      - name: Clone bundle id
+        run: |
+          set -euo pipefail
+          rm -rf work_clone && cp -R work work_clone
+          python3 -c "
+          import plistlib
+          p = 'work_clone/Payload/ssts.app/Info.plist'
+          d = plistlib.load(open(p, 'rb'))
+          d['CFBundleIdentifier'] = 'com.wang.ssts.doc'
+          d['CFBundleDisplayName'] = '\u968f\u8eab\u542c\u4e66\u00b7\u6d4b\u8bd5'
+          d['CFBundleName'] = 'sstsdoc'
+          plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+          print('clone bid ok:', d['CFBundleIdentifier'].encode('unicode_escape').decode())
+          "
+
+      - name: Ad-hoc sign
+        run: |
+          set -euo pipefail
+          for d in work work_clone; do
+            APP="$d/Payload/ssts.app"
+            codesign -f -s - "$APP/Frameworks/libsstsdoc.dylib"
+            codesign -f -s - "$APP"
+          done
+          codesign -dv work/Payload/ssts.app 2>&1 | head -4
+          codesign -dv work_clone/Payload/ssts.app 2>&1 | head -4
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          ( cd work       && zip -qry ../ssts-5.8.1-injected.ipa Payload )
+          ( cd work_clone && zip -qry ../ssts-5.8.1-injected-clone.ipa Payload )
+          ls -lh *.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssts-injected
+          path: |
+            ssts-5.8.1-injected.ipa
+            ssts-5.8.1-injected-clone.ipa
+            libsstsdoc.dylib
+          if-no-files-found: error
