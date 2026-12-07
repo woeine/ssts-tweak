@@ -16,13 +16,46 @@ static UILabel *gLabel = nil;
 static NSTimer *gTimer = nil;
 static NSArray<NSDictionary *> *gLines = nil;   // @[@{@"t": ms, @"x": text}]
 static NSString *gCachePath = nil;
-static NSMutableDictionary *gCacheStamp = nil;  // path -> mtime
 
 static double gBase = 0;        // 上次采到的播放位置（秒）
 static double gBaseAt = 0;      // 采集时刻（CACurrentMediaTime）
 static double gRate = 1.0;
 static double gDur = 0;
+static double gLastElapsed = -1;   // 上一次见到的 elapsed，用来判断宿主有没有重推
 static NSInteger gCurIdx = -1;
+static NSInteger gClockFixes = 0;  // 对表次数（只在诊断模式下显示）
+
+/* 显示策略：默认「没有文稿就彻底不显示」。三指双击切到常显诊断模式，
+ * 状态写进 NSUserDefaults，杀掉 App 也保留。 */
+static BOOL gAlwaysShow = NO;
+static BOOL gGestureDone = NO;
+static double gCacheMTime = 0;
+
+/* 带内边距的 UILabel：直接给 UILabel 设背景色时文字会贴边，圆角也不好看。
+ * UIEdgeInsets 是 4 个独立标量，必须平铺写，用 {{a,b},{c,d}} 会被当成两个标量
+ * 的越界初始化，只有 top/left 生效，左右边距会变成 0。 */
+static const UIEdgeInsets kSDPad = {14.0, 18.0, 16.0, 18.0};   /* top, left, bottom, right */
+
+@interface SDPaddedLabel : UILabel
+@end
+
+@implementation SDPaddedLabel
+- (void)drawTextInRect:(CGRect)rect {
+    CGRect r = UIEdgeInsetsInsetRect(rect, UIEdgeInsetsMake(kSDPad.top, kSDPad.left,
+                                                            kSDPad.bottom, kSDPad.right));
+    [super drawTextInRect:r];
+}
+- (CGRect)textRectForBounds:(CGRect)bounds limitedToNumberOfLines:(NSInteger)lines {
+    UIEdgeInsets in = UIEdgeInsetsMake(kSDPad.top, kSDPad.left, kSDPad.bottom, kSDPad.right);
+    CGRect inner = UIEdgeInsetsInsetRect(bounds, in);
+    CGRect r = [super textRectForBounds:inner limitedToNumberOfLines:lines];
+    r.origin.x -= in.left;
+    r.origin.y -= in.top;
+    r.size.width += in.left + in.right;
+    r.size.height += in.top + in.bottom;
+    return r;
+}
+@end
 
 static NSString *SDStr(id v) {
     if (!v) return @"";
@@ -113,68 +146,162 @@ static NSInteger SDIndexAt(double t) {
 static void SDRender(void) {
     if (!gLabel) return;
 
+    /* 没有文稿就彻底隐藏：不占位、不显示「未就绪」，平时完全看不到这个浮层。
+     * 三指双击可切到常显诊断模式（那时没文稿也显示，方便排查）。 */
+    if (gLines.count == 0 && !gAlwaysShow) {
+        if (!gWindow.hidden) gWindow.hidden = YES;
+        return;
+    }
+    if (gWindow.hidden) gWindow.hidden = NO;
+
     NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo ?: @{};
-    NSString *title = SDStr(info[MPMediaItemPropertyTitle]);
-    NSString *artist = SDStr(info[MPMediaItemPropertyArtist]);
     double dur = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
     double elapsed = SDNum(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
     double rate = SDNum(info[MPNowPlayingInfoPropertyPlaybackRate]);
 
-    /* 校准基准：宿主每次推送 nowPlayingInfo 都重新对表 */
+    /* 校准基准。宿主在播放过程中不会持续刷新 elapsed（它只在暂停 / 拖动 / 换集时重推），
+     * 所以只能用「elapsed 的值变了」或「rate 变了」来判断有没有新数据；
+     * 绝对不能按时间周期强行对表 —— 那会拿一个过期的 elapsed 把进度反复拉回原位，
+     * 表现就是文稿不跟随、暂停一下才跳到正确位置。 */
     if (dur > 0) gDur = dur;
     double now = CACurrentMediaTime();
-    if (fabs(now - gBaseAt) > 3.0 || fabs(elapsed - gBase) > 2.5) {
-        gBase = elapsed; gBaseAt = now;
+    BOOL fresh = (rate != gRate) || (fabs(elapsed - gLastElapsed) > 0.001);
+    if (fresh) {
+        double guess = SDCurrentTime();          /* 用旧基准推出的当前位置 */
+        /* 明显落后的值说明宿主给的是陈旧数据，丢弃继续自推；
+         * 暂停（rate<=0）、前跳、以及基本吻合的更新都采纳。 */
+        if (rate <= 0 || elapsed >= guess - 2.0) {
+            gBase = elapsed;
+            gBaseAt = now;
+            gClockFixes++;
+        }
+        gLastElapsed = elapsed;
     }
     gRate = rate;
 
     double t = SDCurrentTime();
-
-    NSMutableString *s = [NSMutableString string];
-    if (!info.count) {
-        [s appendString:@"等待播放信息…\n(nowPlayingInfo 为空)"];
-    } else {
-        [s appendFormat:@"%@\n%@\n", title.length ? title : @"(无书名)", artist.length ? artist : @"(无集名)"];
-        [s appendFormat:@"%.1f / %.1f s  rate=%.2f", t, gDur, gRate];
-    }
-
-    if (gLines.count) {
-        NSInteger idx = SDIndexAt(t);
-        gCurIdx = idx;
-        [s appendFormat:@"\n— 文稿 %ld/%lu —", (long)(idx + 1), (unsigned long)gLines.count];
-        for (NSInteger i = MAX(0, idx - 1); i <= MIN((NSInteger)gLines.count - 1, idx + 1); i++) {
-            NSString *x = SDStr(gLines[i][@"x"]);
-            [s appendFormat:@"\n%@%@", (i == idx ? @"▶ " : @"   "), x];
-        }
-    } else {
-        [s appendString:@"\n\n文稿：未就绪"];
-    }
-
-    gLabel.text = s;
     CGRect b = UIScreen.mainScreen.bounds;
-    CGFloat w = b.size.width - 32;
-    CGSize fit = [gLabel sizeThatFits:CGSizeMake(w - 16, CGFLOAT_MAX)];
-    gLabel.frame = CGRectMake(16, b.size.height * 0.60, w, fit.height + 16);
+    CGFloat maxW = b.size.width - 28;
+
+    /* 只画正文：标题、集名、时间、条数一概不显示。
+     * 当前句用亮橙 + 加粗 + 大一号，前后句压暗，一眼就能分开。 */
+    if (gLines.count == 0) {
+        NSString *msg = info.count ? @"等待文稿…" : @"等待播放信息…";
+        if (gAlwaysShow) msg = [msg stringByAppendingFormat:@"  fix%ld", (long)gClockFixes];
+        gLabel.attributedText = [[NSAttributedString alloc] initWithString:msg attributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightMedium],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.70]
+        }];
+        CGSize f0 = [gLabel sizeThatFits:CGSizeMake(maxW, CGFLOAT_MAX)];
+        CGFloat w0 = MIN(maxW, f0.width);
+        gLabel.frame = CGRectMake((b.size.width - w0) / 2.0, b.size.height * 0.58, w0, f0.height);
+        return;
+    }
+
+    NSInteger idx = SDIndexAt(t);
+    gCurIdx = idx;
+    NSInteger cnt = (NSInteger)gLines.count;
+    NSInteger from = MAX(0, idx - 1), to = MIN(cnt - 1, idx + 1);
+
+    NSMutableAttributedString *as = [[NSMutableAttributedString alloc] init];
+    for (NSInteger i = from; i <= to; i++) {
+        BOOL cur = (i == idx);
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.lineSpacing = 5;
+        ps.paragraphSpacing = cur ? 6 : 2;
+        ps.alignment = NSTextAlignmentLeft;
+        NSDictionary *a = @{
+            NSFontAttributeName: cur ? [UIFont systemFontOfSize:23 weight:UIFontWeightBold]
+                                     : [UIFont systemFontOfSize:18 weight:UIFontWeightRegular],
+            NSForegroundColorAttributeName: cur
+                ? [UIColor colorWithRed:1.0 green:0.78 blue:0.26 alpha:1.0]
+                : [UIColor colorWithWhite:1.0 alpha:0.42],
+            NSParagraphStyleAttributeName: ps
+        };
+        [as appendAttributedString:[[NSAttributedString alloc] initWithString:SDStr(gLines[i][@"x"])
+                                                                  attributes:a]];
+        if (i < to) {
+            [as appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:a]];
+        }
+    }
+    gLabel.attributedText = as;
+
+    /* 宽度固定成 maxW 再量高度：如果按 fit.width 收窄，文字会按更窄的宽度重排，
+     * 行数变多、高度算少，最后一句会被裁掉。 */
+    CGSize fit = [gLabel sizeThatFits:CGSizeMake(maxW, CGFLOAT_MAX)];
+    gLabel.frame = CGRectMake((b.size.width - maxW) / 2.0, b.size.height * 0.58,
+                              maxW, fit.height);
+}
+
+/* 三指双击切换「常显诊断模式」。浮层本身 userInteractionEnabled=NO（绝不挡宿主按钮），
+ * 所以手势挂在宿主的 keyWindow 上；三指双击跟宿主自身的操作几乎不会冲突。 */
+@interface SDGestureTarget : NSObject
+@end
+
+@implementation SDGestureTarget
+- (void)sdToggle:(UITapGestureRecognizer *)g {
+    gAlwaysShow = !gAlwaysShow;
+    [NSUserDefaults.standardUserDefaults setBool:gAlwaysShow forKey:@"sstsdocOverlayAlways"];
+    if (gWindow) gWindow.hidden = (!gAlwaysShow && gLines.count == 0);
+    SDRender();
+}
+@end
+
+static SDGestureTarget *gGestureTarget = nil;
+
+static void SDInstallGesture(void) {
+    UIWindow *kw = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.isKeyWindow) { kw = w; break; }
+    }
+    if (!kw) return;
+    for (UIGestureRecognizer *gr in kw.gestureRecognizers) {
+        if ([gr isKindOfClass:UITapGestureRecognizer.class]) {
+            UITapGestureRecognizer *t = (UITapGestureRecognizer *)gr;
+            if (t.numberOfTouchesRequired == 3 && t.numberOfTapsRequired == 2) {
+                gGestureDone = YES;
+                return;
+            }
+        }
+    }
+    if (!gGestureTarget) gGestureTarget = [SDGestureTarget new];
+    UITapGestureRecognizer *t = [[UITapGestureRecognizer alloc] initWithTarget:gGestureTarget
+                                                                      action:@selector(sdToggle:)];
+    t.numberOfTouchesRequired = 3;
+    t.numberOfTapsRequired = 2;
+    t.cancelsTouchesInView = NO;      /* 不影响宿主原有手势识别 */
+    [kw addGestureRecognizer:t];
+    gGestureDone = YES;
 }
 
 static void SDTick(void) {
-    /* 每 5 秒重扫一次：换集后插件会写新的 script_<itemId>.json，
-     * 只有路径变了才重新解析，避免同一集反复读盘。 */
+    /* 每 2 秒重扫一次：换集后插件会写新的 script_<itemId>.json。
+     * 路径变了、或同一路径但 mtime 变了才重新解析，避免反复读盘。 */
     static double lastScan = 0;
     double now = CACurrentMediaTime();
-    if (now - lastScan > 5.0) {
+    if (now - lastScan > 2.0) {
         lastScan = now;
         NSString *p = SDFindLatestScript();
-        if (p && ![p isEqualToString:gCachePath]) {
+        double mt = 0;
+        if (p) {
+            NSDate *d = [NSFileManager.defaultManager attributesOfItemAtPath:p error:NULL][NSFileModificationDate];
+            if (d) mt = d.timeIntervalSince1970;
+        }
+        if (!p) {
+            if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; }
+        } else if (![p isEqualToString:gCachePath] || fabs(mt - gCacheMTime) > 0.5) {
             gCachePath = p;
+            gCacheMTime = mt;
             SDLoadScript(p);
         }
     }
+    if (!gGestureDone) SDInstallGesture();
     SDRender();
 }
 
 static void SDSetup(void) {
     if (gWindow) return;
+    gAlwaysShow = [NSUserDefaults.standardUserDefaults boolForKey:@"sstsdocOverlayAlways"];
 
     UIWindowScene *scene = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -199,16 +326,17 @@ static void SDSetup(void) {
     vc.view.backgroundColor = UIColor.clearColor;
     vc.view.userInteractionEnabled = NO;   // 整个浮层不吃触摸，事件穿透到宿主
     gWindow.rootViewController = vc;
-    gWindow.hidden = NO;
+    /* 一开始没有文稿就先不亮出来，等 SDTick 扫到 script_*.json 再显示 */
+    gWindow.hidden = (gLines.count == 0 && !gAlwaysShow);
 
-    gLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    gLabel = [[SDPaddedLabel alloc] initWithFrame:CGRectZero];
     gLabel.numberOfLines = 0;
-    gLabel.font = [UIFont systemFontOfSize:15];
+    gLabel.font = [UIFont systemFontOfSize:20];
     gLabel.textColor = UIColor.whiteColor;
     gLabel.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
-    gLabel.layer.cornerRadius = 10;
+    gLabel.layer.cornerRadius = 14;
     gLabel.clipsToBounds = YES;
-    gLabel.textAlignment = NSTextAlignmentCenter;
+    gLabel.textAlignment = NSTextAlignmentLeft;
     gLabel.text = @"文稿浮层已挂载";
     [vc.view addSubview:gLabel];
 

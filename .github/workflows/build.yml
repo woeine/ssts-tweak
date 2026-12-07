@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -23,7 +26,7 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
             -miphoneos-version-min=15.0 -isysroot "$SDK" \
             -framework UIKit -framework MediaPlayer -framework Foundation \
-            -framework QuartzCore \
+            -framework QuartzCore -framework CoreGraphics \
             -install_name @executable_path/Frameworks/libsstsdoc.dylib \
             -o libsstsdoc.dylib src/Tweak.m
           lipo -info libsstsdoc.dylib
@@ -57,16 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf work_clone && cp -R work work_clone
-          python3 -c "
-          import plistlib
-          p = 'work_clone/Payload/ssts.app/Info.plist'
-          d = plistlib.load(open(p, 'rb'))
-          d['CFBundleIdentifier'] = 'com.wang.ssts.doc'
-          d['CFBundleDisplayName'] = '\u968f\u8eab\u542c\u4e66\u00b7\u6d4b\u8bd5'
-          d['CFBundleName'] = 'sstsdoc'
-          plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
-          print('clone bid ok:', d['CFBundleIdentifier'].encode('unicode_escape').decode())
-          "
+          python3 -c "import plistlib;p='work_clone/Payload/ssts.app/Info.plist';d=plistlib.load(open(p,'rb'));d['CFBundleIdentifier']='com.wang.ssts.doc';d['CFBundleDisplayName']='\u968f\u8eab\u542c\u4e66\u00b7\u6d4b\u8bd5';d['CFBundleName']='sstsdoc';plistlib.dump(d,open(p,'wb'),fmt=plistlib.FMT_BINARY);print('clone bid ok:',d['CFBundleIdentifier'])"
 
       - name: Ad-hoc sign
         run: |
@@ -94,3 +88,16 @@ jobs:
             ssts-5.8.1-injected-clone.ipa
             libsstsdoc.dylib
           if-no-files-found: error
+
+      # 顺带推到 artifacts 分支：Artifacts 下载需要登录态，
+      # 分支快照可以用 codeload 匿名拉取（便于自动化取包）
+      - name: Publish to artifacts branch
+        run: |
+          set -euo pipefail
+          git config user.name "ssts-bot"
+          git config user.email "ssts-bot@users.noreply.github.com"
+          git checkout --orphan artifacts-tmp
+          git rm -rf --cached . >/dev/null
+          git add -f ssts-5.8.1-injected.ipa ssts-5.8.1-injected-clone.ipa libsstsdoc.dylib
+          git commit -q -m "artifacts ${GITHUB_RUN_NUMBER}"
+          git push -f origin artifacts-tmp:artifacts
