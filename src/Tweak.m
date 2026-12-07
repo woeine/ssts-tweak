@@ -18,6 +18,16 @@ static UILabel *gLabel = nil;
 static NSTimer *gTimer = nil;
 static NSArray<NSDictionary *> *gLines = nil;   // @[@{@"t": ms, @"x": text}]
 static NSString *gCachePath = nil;
+/* 文稿自带的元信息（插件写的 ep=章节标题、dur=该集时长秒）。
+ * 只用来回答一个问题：这份文稿是不是正在播的这一集。
+ * 两个信号（时长、标题）**都指向不同**才隐藏，任一像或判不了就放行。 */
+static NSString *gScriptEp = nil;
+static double gScriptDur = 0;    // 0 = 未知
+static double gScriptOv = -1;    // 标题字符重叠度（诊断）
+static int gScriptMatch = 0;     // 1 匹配 / 0 判不了（放行） / -1 明确不同（隐藏）
+/* 「不同」要持续一段时间才真隐藏：同书切集时新文稿通常 1 秒内就到，
+ * 立刻藏会造成闪一下。1.5 秒还不同，才认定是切了源/换了书。 */
+static double gBadSince = 0;
 static double gBase = 0;        // 上次采到的播放位置（秒）
 static double gBaseAt = 0;      // 采集时刻（CACurrentMediaTime）
 static double gRate = 1.0;
@@ -212,10 +222,104 @@ static void SDLoadScript(NSString *path) {
     if (!data) { gLines = nil; return; }
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     if (![obj isKindOfClass:NSDictionary.class]) { gLines = nil; return; }
+    gScriptEp = SDStr(((NSDictionary *)obj)[@"ep"]);
+    if (!gScriptEp.length) gScriptEp = SDStr(((NSDictionary *)obj)[@"title"]);
+    gScriptDur = SDNum(((NSDictionary *)obj)[@"dur"]);
     id lines = ((NSDictionary *)obj)[@"lines"];
     if (![lines isKindOfClass:NSArray.class] || [lines count] == 0) { gLines = nil; return; }
     gLines = lines;
     gCurIdx = -1;
+}
+
+/* 比对用：去空格和常见分隔符，免得「第1集 刚下刑场」和「第1集刚下刑场」被判成两集。 */
+static NSString *SDNorm(NSString *s) {
+    if (!s.length) return @"";
+    NSMutableString *m = [NSMutableString stringWithString:s];
+    for (NSString *j in @[@" ", @"\u3000", @"\n", @"\t", @"·", @"-", @"—", @"_", @"|"]) {
+        [m replaceOccurrencesOfString:j withString:@"" options:0 range:NSMakeRange(0, m.length)];
+    }
+    return m;
+}
+
+/* 抽「第 N 集/章/回/节/话/期」的 N，抽不到返回 0。 */
+static NSInteger SDEpNum(NSString *s) {
+    if (!s.length) return 0;
+    static NSRegularExpression *re = nil;
+    if (!re) {
+        re = [NSRegularExpression regularExpressionWithPattern:@"第\\s*(\\d+)\\s*[集章回节话期]"
+                                                      options:0 error:NULL];
+    }
+    NSTextCheckingResult *m = [re firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    if (!m || m.numberOfRanges < 2) return 0;
+    return [s substringWithRange:[m rangeAtIndex:1]].integerValue;
+}
+
+/* 「第、集、的、我」这类字哪个标题都有，算重叠度时必须剔掉。 */
+static BOOL SDStopChar(unichar c) {
+    static NSString *stop = @"第集章回节话期的了是我你他她它们在有和与就都也还把被让给对从到这那个上下中小一二三四五六七八九十零百千万";
+    return [stop rangeOfString:[NSString stringWithCharacters:&c length:1]].location != NSNotFound;
+}
+
+/* 标题相似度 = 有效字符集合的交集 ÷ 较小那边的大小。
+ * 用集合不用子串包含：宿主常把「书名+集名+时长」拼成一个 title，
+ * 包含判断会把同一集判成不相关（上一版就是因此把浮层全藏了）。 */
+static double SDOverlap(NSString *a, NSString *b) {
+    if (!a.length || !b.length) return 0;
+    NSMutableSet *sa = [NSMutableSet set], *sb = [NSMutableSet set];
+    for (NSUInteger i = 0; i < a.length; i++) {
+        unichar c = [a characterAtIndex:i];
+        if (c < 0x80 && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) continue;
+        if (SDStopChar(c)) continue;
+        [sa addObject:@(c)];
+    }
+    for (NSUInteger i = 0; i < b.length; i++) {
+        unichar c = [b characterAtIndex:i];
+        if (c < 0x80 && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) continue;
+        if (SDStopChar(c)) continue;
+        [sb addObject:@(c)];
+    }
+    if (!sa.count || !sb.count) return 0;
+    NSMutableSet *in = [NSMutableSet setWithSet:sa];
+    [in intersectSet:sb];
+    return (double)in.count / (double)MIN(sa.count, sb.count);
+}
+
+/* 判定这份文稿是否属于正在播的曲目。
+ * 返回 1 匹配、-1 明确不是这一集（隐藏）、0 判不了（放行）。
+ * 原则：宁可多显示，也不乱藏 —— 只有证据够硬才返回 -1。
+ *   1) 时长是硬信号：两边都 >30s 且差 ≤5s → 同一集（直接返回 1，不再看标题）；
+ *      差 >5s 先记着，等标题那边也否掉才隐藏。
+ *      不用 gDur 兜底 —— 那是上一集的时长，切源时用它会误判。
+ *   2) 集号：都抽得到且不同，再要求标题几乎没共同字（<0.3）才隐藏；
+ *      集号相同 → 直接放行（同书切集文稿还没写完的那 1 秒不能闪）。
+ *   3) 宿主只给书名（标题里没有集号）→ 不靠字符猜，交给时长；
+ *      时长也拿不到 → 放行。
+ *   4) 老稿没有 ep/dur → 放行，保持旧行为。 */
+static int SDScriptMatch(NSDictionary *info) {
+    gScriptOv = -1;
+    BOOL hasEp = (gScriptEp.length > 0);
+    double sd = gScriptDur;
+    if (!hasEp && sd <= 0) return 0;
+
+    double nd = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
+    BOOL durCmp = (sd > 30 && nd > 30);
+    if (durCmp && fabs(sd - nd) <= 5.0) return 1;
+
+    NSString *now = SDStr(info[MPMediaItemPropertyTitle]);
+    if (!hasEp) return durCmp ? -1 : 0;          /* 没有集名，只能信时长 */
+    if (!now.length) return 0;                    /* 拿不到标题，别猜 */
+
+    NSString *a = SDNorm(gScriptEp), *b = SDNorm(now);
+    double ov = SDOverlap(a, b);
+    gScriptOv = ov;
+    NSInteger ea = SDEpNum(a), eb = SDEpNum(b);
+
+    if (ea > 0 && eb > 0) {
+        if (ea == eb) return 1;
+        return (ov >= 0.3) ? 1 : -1;
+    }
+    if (eb == 0) return durCmp ? -1 : 0;          /* 现在只有书名：不敢靠字符判 */
+    return (ov < 0.15) ? -1 : 1;
 }
 
 /* 当前播放位置：nowPlayingInfo 只在状态变化时刷新，暂停时不走，
@@ -294,11 +398,22 @@ static void SDRender(void) {
 
     NSDictionary *info = MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo ?: @{};
 
-    /* 判定只有一条：有文稿就显示，没文稿就隐藏。
-     * 不做集号/标题/时长的归属校验 —— 宿主给的 title 格式太多变（书名+集名+时长拼一起、
-     * 只给书名、给不出版本号…），任何比对都会误判，结果是有稿却整体藏掉。
-     * 跨源残留旧稿的问题交给插件设置里的「显示文稿浮层」开关，不靠猜。 */
-    if (gLines.count == 0 && !gAlwaysShow) {
+    /* 两步：① 没有文稿 → 隐藏；② 有文稿但要确认它属于正在播的这一集。
+     * 判定保守（见 SDScriptMatch）：判不了就放行，只有时长和标题都指向不同才藏。 */
+    gScriptMatch = SDScriptMatch(info);
+
+    /* 判成「不是这一集」后不立刻藏：同书切集时新文稿约 1 秒内到，立刻藏会闪一下。
+     * 连续 1.5 秒都对不上，才认定切了源或换了书。 */
+    if (gScriptMatch < 0) {
+        if (gBadSince <= 0) gBadSince = CACurrentMediaTime();
+    } else {
+        gBadSince = 0;
+    }
+    BOOL mismatch = (gScriptMatch < 0 && gBadSince > 0 &&
+                     CACurrentMediaTime() - gBadSince >= 1.5);
+
+    /* 诊断模式（三指双击）不看这两条，永远显示，方便排查 */
+    if (!gAlwaysShow && (gLines.count == 0 || mismatch)) {
         if (!gWindow.hidden) gWindow.hidden = YES;
         return;
     }
@@ -377,10 +492,10 @@ static void SDRender(void) {
     if (gLines.count == 0) {
         NSString *msg = info.count ? @"等待文稿…" : @"等待播放信息…";
         if (gAlwaysShow) {
-            msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  %lu 行  %@",
+            msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  m=%d  %lu 行  %@\nep=%@",
                    (int)fromPlayer, elapsed, gRate, rateKnown ? @"" : @"(缺)",
-                   (unsigned long)gLines.count,
-                   [gCachePath lastPathComponent] ?: @"无缓存"];
+                   gScriptMatch, (unsigned long)gLines.count,
+                   [gCachePath lastPathComponent] ?: @"无缓存", gScriptEp ?: @"无"];
         }
         gLabel.attributedText = [[NSAttributedString alloc] initWithString:msg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:15 weight:UIFontWeightMedium],
@@ -425,9 +540,11 @@ static void SDRender(void) {
     if (gAlwaysShow || !fromPlayer) {
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
+        double bd = (gBadSince > 0) ? (CACurrentMediaTime() - gBadSince) : 0;
         NSString *dbg = [NSString stringWithFormat:
-                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d %ld/%ld %@",
+                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@",
                          t, (int)fromPlayer, gLead, gRate, (long)ps, (int)playing,
+                         gScriptMatch, bd, gScriptOv, gScriptDur, dur,
                          (long)(idx + 1), (long)cnt, fn];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
             NSFontAttributeName: [UIFont systemFontOfSize:10],
@@ -617,7 +734,7 @@ static void SDTick(void) {
             if (d) mt = d.timeIntervalSince1970;
         }
         if (!p) {
-            if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; }
+            if (gCachePath) { gCachePath = nil; gCacheMTime = 0; gLines = nil; gScriptEp = nil; gScriptDur = 0; }
         } else if (force || ![p isEqualToString:gCachePath] || fabs(mt - gCacheMTime) > 0.05) {
             gCachePath = p;
             gCacheMTime = mt;
