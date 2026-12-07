@@ -35,6 +35,8 @@ static BOOL gWaitScript = NO;
 static double gWaitAt = 0;
 static double gWaitWall = 0;   // 换曲时刻的墙钟（秒），与文稿文件 mtime 比
 static NSString *gSigTitle = nil;
+static NSString *gSigCand = nil;    // 待确认的新标题（抖动过滤用）
+static double gSigCandAt = 0;
 static NSString *gNowTitle = nil;   // 诊断用
 /* 没有任何播放器实例的起算时刻。App 重启后沙盒里的旧文稿还在，浮层会「无片而播」，
  * 连续 3 秒拿不到 AVPlayerItem 就收起来。 */
@@ -106,9 +108,11 @@ static void SDInstallHooks(void) {
     }
 }
 
-/* 显示策略：默认「没有文稿就彻底不显示」。三指双击切到常显诊断模式，
- * 状态写进 NSUserDefaults，杀掉 App 也保留。 */
-static BOOL gAlwaysShow = NO;
+/* 诊断行开关：只控制正文下面那几行字显不显示，**绝不参与显隐判定**。
+ * 教训：以前它叫「常显诊断模式」，一旦打开就跳过 mismatch/noPlay 判断，
+ * 切到没有文稿的源（如喜马）时旧稿永远挂着，看起来像"换曲检测没生效"。
+ * 现在单击浮层切换，不持久化，重启即恢复默认隐藏。 */
+static BOOL gShowDiag = NO;
 static BOOL gGestureDone = NO;
 static double gCacheMTime = 0;
 
@@ -259,6 +263,21 @@ static NSString *SDNorm(NSString *s) {
     return m;
 }
 
+/* 标题归一：去掉括号（里面通常是时长/来源）、去掉 mm:ss 进度，只留「书名+集名」主体。
+ * 宿主常把进度拼进 title，直接原样比会每帧都"换了曲"，所以必须先剥掉。 */
+static NSString *SDTitleKey(NSString *s) {
+    if (!s.length) return @"";
+    NSMutableString *m = [NSMutableString stringWithString:s];
+    static NSRegularExpression *reParen = nil, *reTime = nil;
+    if (!reParen) reParen = [NSRegularExpression regularExpressionWithPattern:@"[（(][^）)]*[）)]"
+                                                                    options:0 error:NULL];
+    if (!reTime) reTime = [NSRegularExpression regularExpressionWithPattern:@"\\d{1,2}:\\d{2}(:\\d{2})?"
+                                                                   options:0 error:NULL];
+    [reParen replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@""];
+    [reTime replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@""];
+    return [m stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+}
+
 /* 抽「第 N 集/章/回/节/话/期」的 N，抽不到返回 0。 */
 static NSInteger SDEpNum(NSString *s) {
     if (!s.length) return 0;
@@ -336,7 +355,10 @@ static int SDScriptMatch(NSDictionary *info) {
      *    于是时长先返回「同一集」，集号 4≠2 根本没被检查 → 浮层挂着上一本书的稿。
      *    只要两边都能抽到集号，就按集号定生死，时长不参与。 */
     if (ea > 0 && eb > 0) {
-        if (ea != eb) return (ov >= 0.9) ? 2 : -1;   /* 集号不同：除非标题几乎一模一样 */
+        /* 集号不同就是不同集，哪怕书名一模一样。
+         * 以前这里留了个 `ov >= 0.9 就当同一集` 的逃生口，结果同一本书切集时书名占满字数、
+         * 重叠度必然接近 1.0，把 4≠108 这个铁证直接盖掉 —— 这正是「同一本书换集后浮层挂旧稿」的主因。 */
+        if (ea != eb) return -1;
         return (ov >= 0.15) ? 2 : -1;                /* 集号相同且有共同字 = 强证据 */
     }
 
@@ -432,16 +454,29 @@ static void SDRender(void) {
     AVPlayerItem *ci = pp0 ? pp0.currentItem : nil;
     gNowTitle = SDStr(info[MPMediaItemPropertyTitle]);
     BOOL trackChanged = NO;
-    if (ci) {
-        /* 有 item 就只信 item —— 宿主偶尔会往 title 里拼时长/进度，按标题判会假换曲，
-         * 一旦假换曲又没新稿，3 秒后就把正常文稿藏了。
-         * 首次拿到 item 也算换曲：App 刚重启时沙盒里的稿是上一会话的，不能无条件信。 */
-        if (!gPlayerItem || ci != gPlayerItem) trackChanged = YES;
-        gPlayerItem = ci;
-    } else if (gSigTitle && ![gSigTitle isEqualToString:(gNowTitle ?: @"")]) {
-        trackChanged = YES;
+    double nowT0 = CACurrentMediaTime();
+
+    /* item 变了：最硬的判据，立刻认。 */
+    if (ci && (!gPlayerItem || ci != gPlayerItem)) trackChanged = YES;
+    if (ci) gPlayerItem = ci;
+
+    /* 标题也参与判定：有些源切集时复用同一个 AVPlayerItem，只看 item 会漏；
+     * 但宿主会把进度/时长拼进 title，所以先归一化（SDTitleKey 剥掉括号和 mm:ss），
+     * 再要求新标题稳定 0.8 秒才认 —— 否则抖动会让换曲无限触发，等稿永远等不满 3 秒。 */
+    NSString *tk = SDTitleKey(gNowTitle);
+    if (tk.length && ![tk isEqualToString:(gSigTitle ?: @"")]) {
+        if (![tk isEqualToString:(gSigCand ?: @"")]) {
+            gSigCand = tk;
+            gSigCandAt = nowT0;
+        } else if (nowT0 - gSigCandAt >= 0.8) {
+            trackChanged = YES;
+            gSigTitle = tk;
+            gSigCand = nil;
+        }
+    } else {
+        gSigCand = nil;
+        if (tk.length) gSigTitle = tk;
     }
-    gSigTitle = gNowTitle ?: @"";
 
     double nowT = CACurrentMediaTime();
     if (trackChanged) {
@@ -473,8 +508,9 @@ static void SDRender(void) {
     BOOL mismatch = (gScriptMatch < 0 && gBadSince > 0 &&
                      (waited || nowT - gBadSince >= 2.0));
 
-    /* 诊断模式（单指双击浮层开关）不看这几条，永远显示，方便排查 */
-    if (!gAlwaysShow && (gLines.count == 0 || mismatch || noPlay)) {
+    /* 显隐只看三件事：有没有文稿、是否判成别的集、是否根本没在播。
+     * 诊断开关不参与 —— 否则排查时一开就把隐藏逻辑废掉。 */
+    if (gLines.count == 0 || mismatch || noPlay) {
         if (!gWindow.hidden) gWindow.hidden = YES;
         return;
     }
@@ -555,7 +591,7 @@ static void SDRender(void) {
      * 当前句用亮橙 + 加粗 + 大一号，前后句压暗，一眼就能分开。 */
     if (gLines.count == 0) {
         NSString *msg = info.count ? @"等待文稿…" : @"等待播放信息…";
-        if (gAlwaysShow) {
+        if (gShowDiag) {
             msg = [msg stringByAppendingFormat:@"\npl=%d  e=%.1f  r=%.2f%@  m=%d  %lu 行  %@\nep=%@\ntt=%@",
                    (int)fromPlayer, elapsed, gRate, rateKnown ? @"" : @"(缺)",
                    gScriptMatch, (unsigned long)gLines.count,
@@ -599,21 +635,17 @@ static void SDRender(void) {
             [as appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n" attributes:a]];
         }
     }
-    /* 诊断行：t=时间(=播放器 currentTime) pl=1 表示读到了播放器实例 e=宿主 elapsed
-     * r=倍速 ps=播放状态 行=当前行/总行 文件=缓存文件名尾号。
-     * 拿不到播放器时**自动显示**，不用手势 —— 否则出问题时连证据都没有。 */
-    /* 诊断行：常显模式、拿不到播放器、或归属判定不是「确定匹配」时自动出现，
-     * 免得出了问题却看不到证据。正常播放（m=1）时不显示。 */
-    if (gAlwaysShow || !fromPlayer || gScriptMatch != 1) {
-        NSString *ah = gAlwaysShow ? (mismatch ? @" [常显·应隐藏]" : @" [常显]") : @"";
+    /* 诊断行只由「单击浮层」控制，默认不显示。
+     * 以前是异常时自动冒出来，结果切源后每屏都挂着一堆参数，正常阅读很碍事。 */
+    if (gShowDiag) {
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         double bd = (gBadSince > 0) ? (CACurrentMediaTime() - gBadSince) : 0;
         NSString *tts = (gNowTitle.length > 12) ? [gNowTitle substringToIndex:12] : (gNowTitle ?: @"");
         NSString *eps = (gScriptEp.length > 14) ? [gScriptEp substringToIndex:14] : (gScriptEp ?: @"无");
         NSString *dbg = [NSString stringWithFormat:
-                         @"\n%@t=%.1f pl=%d np=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d w=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@\ntt=%@\nep=%@",
-                         ah, t, (int)fromPlayer, (int)hasPlayer, gLead, gRate, (long)ps, (int)playing,
+                         @"\nt=%.1f pl=%d np=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d w=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@\ntt=%@\nep=%@",
+                         t, (int)fromPlayer, (int)hasPlayer, gLead, gRate, (long)ps, (int)playing,
                          gScriptMatch, (int)gWaitScript, bd, gScriptOv, gScriptDur, dur,
                          (long)(idx + 1), (long)cnt, fn, tts, eps];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
@@ -687,15 +719,15 @@ static double gDragLead0 = 0;           // 起手时的提前量
 
 static SDDragTarget *gDragTarget = nil;
 
-/* 双击浮层切换「常显诊断模式」。手势挂在**浮层自己的窗口**里 ——
- * 之前挂在宿主 keyWindow 上，被 SwiftUI 的手势竞技场吃掉，三指双击完全没反应。 */
+/* 单击浮层切换「诊断行显示」。只是把正文下面那几行参数显示/隐藏，
+ * 不影响浮层本身的显隐判断。不写 NSUserDefaults —— 重启即回到干净状态。
+ * 手势挂在**浮层自己的窗口**里 —— 之前挂在宿主 keyWindow 上，被 SwiftUI 的手势竞技场吃掉。 */
 @interface SDGestureTarget : NSObject
 @end
 
 @implementation SDGestureTarget
 - (void)sdToggle:(UITapGestureRecognizer *)g {
-    gAlwaysShow = !gAlwaysShow;
-    [NSUserDefaults.standardUserDefaults setBool:gAlwaysShow forKey:@"sstsdocOverlayAlways"];
+    gShowDiag = !gShowDiag;
     if (gWindow) gWindow.hidden = NO;
     SDRender();
 }
@@ -709,7 +741,7 @@ static void SDInstallGesture(void) {
     if (!gGestureTarget) gGestureTarget = [SDGestureTarget new];
     UITapGestureRecognizer *t = [[UITapGestureRecognizer alloc] initWithTarget:gGestureTarget
                                                                       action:@selector(sdToggle:)];
-    t.numberOfTapsRequired = 2;
+    t.numberOfTapsRequired = 1;
     t.numberOfTouchesRequired = 1;
     t.cancelsTouchesInView = NO;
     [root addGestureRecognizer:t];
@@ -824,7 +856,10 @@ static void SDTick(void) {
 static void SDSetup(void) {
     if (gWindow) return;
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    gAlwaysShow = [ud boolForKey:@"sstsdocOverlayAlways"];
+    /* 旧版本把「常显诊断」写进了 defaults，导致一开就永不隐藏。
+     * 现在不再读它，并主动清掉，免得老用户升级后还带着这个坑。 */
+    [ud removeObjectForKey:@"sstsdocOverlayAlways"];
+    gShowDiag = NO;
     /* 位置版本：老版本存的是「全屏窗口里的坐标」，语义变了，读到旧值就丢掉重来 */
     if ([ud integerForKey:@"sstsdocPosVer"] >= 2 && [ud objectForKey:@"sstsdocCy"]) {
         gPosX = [ud doubleForKey:@"sstsdocCx"];
@@ -876,7 +911,7 @@ static void SDSetup(void) {
     vc.view = root;
     gWindow.rootViewController = vc;
     /* 一开始没有文稿就先不亮出来，等 SDTick 扫到 script_*.json 再显示 */
-    gWindow.hidden = (gLines.count == 0 && !gAlwaysShow);
+    gWindow.hidden = (gLines.count == 0);
 
     gLabel = [[SDPaddedLabel alloc] initWithFrame:CGRectZero];
     gLabel.numberOfLines = 0;
