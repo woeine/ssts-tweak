@@ -572,13 +572,14 @@ static void SDRender(void) {
     /* 诊断行：常显模式、拿不到播放器、或归属判定不是「确定匹配」时自动出现，
      * 免得出了问题却看不到证据。正常播放（m=1）时不显示。 */
     if (gAlwaysShow || !fromPlayer || gScriptMatch != 1) {
+        NSString *ah = gAlwaysShow ? (mismatch ? @" [常显·应隐藏]" : @" [常显]") : @"";
         NSString *fn = [gCachePath lastPathComponent] ?: @"无缓存";
         if (fn.length > 14) fn = [fn substringFromIndex:fn.length - 14];
         double bd = (gBadSince > 0) ? (CACurrentMediaTime() - gBadSince) : 0;
         NSString *tts = (gNowTitle.length > 12) ? [gNowTitle substringToIndex:12] : (gNowTitle ?: @"");
         NSString *dbg = [NSString stringWithFormat:
-                         @"\nt=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d w=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@\ntt=%@",
-                         t, (int)fromPlayer, gLead, gRate, (long)ps, (int)playing,
+                         @"\n%@t=%.1f pl=%d lead=%+.1f r=%.2f ps=%ld 播放=%d m=%d w=%d bd=%.1f ov=%.2f sd=%.0f/%.0f %ld/%ld %@\ntt=%@",
+                         ah, t, (int)fromPlayer, gLead, gRate, (long)ps, (int)playing,
                          gScriptMatch, (int)gWaitScript, bd, gScriptOv, gScriptDur, dur,
                          (long)(idx + 1), (long)cnt, fn, tts];
         [as appendAttributedString:[[NSAttributedString alloc] initWithString:dbg attributes:@{
