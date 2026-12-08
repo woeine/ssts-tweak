@@ -25,6 +25,18 @@ static NSString *gScriptEp = nil;
 static double gScriptDur = 0;    // 0 = 未知
 static double gScriptOv = -1;    // 标题字符重叠度（诊断）
 static int gScriptMatch = 0;     // 1 匹配 / 0 判不了（放行） / -1 明确不同（隐藏）
+/* 文稿自带的 cid：插件每集落盘时都会写。用它代替 mtime 判「是不是这一曲的新稿」——
+ * 插件是在 audio() 里取稿落盘的，那一刻一定早于播放开始（实测差 1~3 秒），
+ * 拿 mtime 跟「换曲时刻」比几乎永远不成立，换曲 3 秒后必被误收起（实测就是这个 bug）。 */
+static NSString *gScriptCid = nil;
+static NSString *gWaitCid = nil;   // 换曲那一刻还在用的 cid（换了曲还没换稿时就等于它）
+/* 按「当前播放的集」在缓存目录里另挑的稿。宿主自动进下一集 / 换剧时，
+ * 插件不一定收到播放回调，script_current.json 可能还停在上一集；
+ * 但预取时每集自己的 script_<cid>.json 早就落盘了，按集号找回来即可。 */
+static NSString *gAltPath = nil;
+static NSString *gAltKey = nil;    // 挑中它时的标题 key
+static double gAltAt = 0;          // 这次挑选的时刻（找到/没找到都缓存 2 秒，别每帧探文件）
+static NSArray *gScriptList = nil; // 最近一次扫描到的 script_*.json（按 mtime 降序）
 /* 「不同」要持续一段时间才真隐藏：同书切集时新文稿通常 1 秒内就到，
  * 立刻藏会造成闪一下。1.5 秒还不同，才认定是切了源/换了书。 */
 static double gBadSince = 0;
@@ -199,6 +211,9 @@ static NSString *SDFindLatestScript(void) {
      * 不重写文件，mtime 反而是别的集更新 —— 于是浮层显示上一集的文稿（实测踩过）。 */
     NSString *cur = nil;
     NSDate *curDate = nil;
+    /* 顺手把这一轮扫到的所有 script_<cid>.json 收下来（按 mtime 降序，留最新的 40 份）。
+     * 「按当前集找稿」要用它，免得每次重新遍历沙盒（一次要几百毫秒）。 */
+    NSMutableArray *all = [NSMutableArray array];
     int guard = 0;
 
     while (stack.count && guard++ < 3000) {
@@ -226,12 +241,21 @@ static NSString *SDFindLatestScript(void) {
             if (!bestDate || [d compare:bestDate] == NSOrderedDescending) {
                 bestDate = d; best = full;
             }
+            [all addObject:@{@"p": full, @"d": (d ?: NSDate.distantPast)}];
         }
     }
+    if (all.count) {
+        [all sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+            return [(NSDate *)y[@"d"] compare:(NSDate *)x[@"d"]];      /* 新的排前面 */
+        }];
+        if (all.count > 40) [all removeObjectsInRange:NSMakeRange(40, all.count - 40)];
+    }
+    gScriptList = all.count ? all : nil;
     return cur ? cur : best;
 }
 
 static void SDLoadScript(NSString *path) {
+    gScriptCid = nil;
     if (!path) { gLines = nil; return; }
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data) { gLines = nil; return; }
@@ -240,17 +264,26 @@ static void SDLoadScript(NSString *path) {
     gScriptEp = SDStr(((NSDictionary *)obj)[@"ep"]);
     if (!gScriptEp.length) gScriptEp = SDStr(((NSDictionary *)obj)[@"title"]);
     gScriptDur = SDNum(((NSDictionary *)obj)[@"dur"]);
+    gScriptCid = SDStr(((NSDictionary *)obj)[@"cid"]);
     id lines = ((NSDictionary *)obj)[@"lines"];
     if (![lines isKindOfClass:NSArray.class] || [lines count] == 0) { gLines = nil; return; }
     gLines = lines;
     gCurIdx = -1;
-    /* 关键：不能「解析成功」就认为插件跟上了。换曲后 SDTick 可能因为别的原因重解析同一份旧文件，
-     * 那样会把等稿状态清掉，等稿机制等于失效（实测切书后浮层一直挂着上一本）。
-     * 只有文件 mtime 晚于换曲时刻，才算是这一曲的新稿。留 0.5s 容差给文件系统的秒级时间戳。 */
+    /* 判「这是不是这一曲的新稿」不再看 mtime。
+     * 插件是在 audio() 里取稿落盘的，那一刻必然早于播放开始（实测差 1~3 秒），
+     * 旧规则「mtime 晚于换曲时刻 0.5 秒内」几乎永远不成立 → 等稿状态清不掉 →
+     * 换曲 3 秒后必被误判成旧稿收起，表现就是「显示三秒就消失，点暂停再播才回来」。
+     * 改看内容身份：文稿自带的 cid 跟换曲那一刻还在用的 cid 不同，就是新稿。 */
     NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
     NSDate *md = attr[NSFileModificationDate];
     double mt = md ? [md timeIntervalSince1970] : 0;
-    if (mt <= 0 || mt >= gWaitWall - 0.5) gWaitScript = NO;
+    if (gWaitScript) {
+        if (gScriptCid.length && gWaitCid && ![gScriptCid isEqualToString:gWaitCid]) {
+            gWaitScript = NO;
+        } else if (!gScriptCid.length && mt >= gWaitWall - 6.0) {
+            gWaitScript = NO;      /* 老格式没有 cid：退回 mtime，但放宽到 6 秒 */
+        }
+    }
 }
 
 /* 比对用：去空格和常见分隔符，免得「第1集 刚下刑场」和「第1集刚下刑场」被判成两集。 */
@@ -278,17 +311,27 @@ static NSString *SDTitleKey(NSString *s) {
     return [m stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
 }
 
-/* 抽「第 N 集/章/回/节/话/期」的 N，抽不到返回 0。 */
+/* 抽集号，抽不到返回 0。两种格式：
+ *   ①「第 21 集 / 章 / 回」——番茄等；
+ *   ②「平凡的世界21 | 润叶表白」——喜马的章节名没有「第N集」，集号就贴在书名后面、竖线前面。
+ *     不认这种的话，同一本书相邻两集的有效字符重合度能到 0.87（书名一样、集名用字也常撞），
+ *     会被当成同一集，本集末尾就会挂着下一集的文字。 */
 static NSInteger SDEpNum(NSString *s) {
     if (!s.length) return 0;
-    static NSRegularExpression *re = nil;
+    static NSRegularExpression *re = nil, *re2 = nil;
     if (!re) {
         re = [NSRegularExpression regularExpressionWithPattern:@"第\\s*(\\d+)\\s*[集章回节话期]"
                                                       options:0 error:NULL];
+        re2 = [NSRegularExpression regularExpressionWithPattern:@"(\\d{1,4})\\s*[|｜]"
+                                                       options:0 error:NULL];
     }
     NSTextCheckingResult *m = [re firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
-    if (!m || m.numberOfRanges < 2) return 0;
-    return [s substringWithRange:[m rangeAtIndex:1]].integerValue;
+    if (m && m.numberOfRanges >= 2) return [s substringWithRange:[m rangeAtIndex:1]].integerValue;
+    /* 第二种：先把 mm:ss 剥掉，免得把「世界 21:30」当成第 21 集 */
+    NSString *t = SDTitleKey(s);
+    m = [re2 firstMatchInString:t options:0 range:NSMakeRange(0, t.length)];
+    if (m && m.numberOfRanges >= 2) return [t substringWithRange:[m rangeAtIndex:1]].integerValue;
+    return 0;
 }
 
 /* 「第、集、的、我」这类字哪个标题都有，算重叠度时必须剔掉。 */
@@ -321,6 +364,44 @@ static double SDOverlap(NSString *a, NSString *b) {
     return (double)in.count / (double)MIN(sa.count, sb.count);
 }
 
+/* 按「正在播的集」在缓存里找一份属于它的稿。
+ * 宿主自动进入下一集、或者从别的剧切过来时，插件不一定收到 playing 回调，
+ * script_current.json 就还停在上一集；但每集自己的 script_<cid>.json 在预取时就落盘了。
+ * 判定沿用 SDScriptMatch 的规则：先比集号，集号相同还要求书名有共同字，避免「都是第5集」误配。 */
+static NSString *SDScriptPathForTitle(NSString *nowTitle) {
+    if (!gScriptList.count || !nowTitle.length) return nil;
+    NSString *b = SDNorm(nowTitle);
+    NSString *bk = SDNorm(SDTitleKey(nowTitle));
+    if (!b.length) return nil;
+    NSInteger eb = SDEpNum(nowTitle);
+    NSString *bestPath = nil;
+    int bestScore = 0;
+    int probe = 0;
+    for (NSDictionary *f in gScriptList) {
+        if (probe++ >= 20) break;      /* 只探最新的 20 份，控制开销 */
+        NSString *p = f[@"p"];
+        NSData *data = [NSData dataWithContentsOfFile:p];
+        if (!data) continue;
+        id o = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![o isKindOfClass:NSDictionary.class]) continue;
+        NSString *ep = SDStr(((NSDictionary *)o)[@"ep"]);
+        if (!ep.length) ep = SDStr(((NSDictionary *)o)[@"title"]);
+        if (!ep.length) continue;
+        NSString *a = SDNorm(ep);
+        NSString *ak = SDNorm(SDTitleKey(ep));
+        int score = 0;
+        /* 逐字相同最硬：插件写的就是目录里那一行，宿主播放信息里的标题也是它。
+         * 喜马 / 番茄的集名经常不带「第N集」，光比集号抽不出来，靠这条兜底。 */
+        if (ak.length >= 4 && bk.length >= 4 && [ak isEqualToString:bk]) score = 3;
+        else if (a.length >= 4 && b.length >= 4 && [a isEqualToString:b]) score = 3;
+        else if (eb > 0 && SDEpNum(ep) == eb && SDOverlap(a, b) >= 0.15) score = 2;
+        else if (SDOverlap(a, b) >= 0.6) score = 1;
+        if (score > bestScore) { bestScore = score; bestPath = p; }
+        if (bestScore >= 3) break;     /* 已经逐字命中，不用再找 */
+    }
+    return bestPath;
+}
+
 /* 判定这份文稿是否属于正在播的曲目。
  * 返回 1 匹配、-1 明确不是这一集（隐藏）、0 判不了（放行）。
  * 原则：集号能比就比集号，集号比不了才退回时长；都判不了就放行（0）。
@@ -341,13 +422,27 @@ static int SDScriptMatch(NSDictionary *info) {
 
     NSString *a = hasEp ? SDNorm(gScriptEp) : @"";
     NSString *b = now.length ? SDNorm(now) : @"";
+    /* 逐字相同：宿主播放信息里的标题就是目录里那一行，插件写稿用的也是它。
+     * 喜马 / 番茄的集名经常是「平凡的世界21 | 润叶表白」这种，压根没有「第N集」，
+     * 抽不到集号就会一路判成「判不了」，然后被「换曲 3 秒没新稿就收起」的规则误杀
+     * —— 实测就是这个原因（显示三秒消失、点暂停再播才回来）。 */
+    if (a.length >= 4 && b.length >= 4) {
+        NSString *ak = SDNorm(SDTitleKey(a));
+        NSString *bk = SDNorm(SDTitleKey(b));
+        if ([a isEqualToString:b] || (ak.length >= 4 && bk.length >= 4 && [ak isEqualToString:bk])) {
+            gScriptOv = 1.0;
+            return 2;
+        }
+    }
     double ov = 0;
     NSInteger ea = 0, eb = 0;
     if (a.length && b.length) {
         ov = SDOverlap(a, b);
         gScriptOv = ov;
-        ea = SDEpNum(a);
-        eb = SDEpNum(b);
+        /* 注意：集号从**原始标题**抽。SDNorm 会把竖线一起剥掉，
+         * 「平凡的世界21 | 润叶表白」那种格式就再也认不出 21 了。 */
+        ea = SDEpNum(gScriptEp ?: @"");
+        eb = SDEpNum(now ?: @"");
     }
 
     /* ① 集号优先于时长。这是踩过的坑：宿主没给标题（实测 tt= 为空）时只剩时长一条判据，
@@ -483,6 +578,9 @@ static void SDRender(void) {
         gWaitScript = YES;
         gWaitAt = nowT;
         gWaitWall = [[NSDate date] timeIntervalSince1970];
+        gWaitCid = gScriptCid;      /* 记住换曲前那份稿的身份，cid 一变就说明新稿到了 */
+        gAltPath = nil;             /* 换曲后按新标题重新挑稿 */
+        gAltKey = nil;
     }
 
     /* 一个播放器都没有：App 重启后没点播，沙盒里的旧稿不该继续走字幕。给 3 秒宽限，
@@ -494,9 +592,42 @@ static void SDRender(void) {
     /* ② 有文稿才谈归属；判不了就放行，只有证据够硬才藏（见 SDScriptMatch）。 */
     BOOL waited = (gWaitScript && nowT - gWaitAt >= 3.0);
     gScriptMatch = SDScriptMatch(info);       /* 2 强（集号+标题） / 1 弱 / 0 判不了 / -1 不同 */
-    /* ③ 换曲后 3 秒没等到新稿：除非集号+标题都确认是同一集，否则认定这份稿属于上一曲。
-     *    这是不依赖宿主标题格式的硬判据 —— 切到别的源永远不会有新稿，必然收起。 */
-    if (waited && gScriptMatch != 2) gScriptMatch = -1;
+    /* ③ 一判成「不是这一集」就先别收起：去缓存目录里按「当前集」另找一份稿。
+     *    宿主自动进下一集 / 从别的剧切过来时，插件不一定收到 playing 回调，
+     *    script_current.json 可能还停在上一集，但那一集自己的 script_<cid>.json 预取时就落盘了。
+     *    「找过没有」按标题 key 缓存 2 秒，免得每帧都去读文件。 */
+    if (hasPlayer && gScriptMatch != 2) {   /* 没在播就别去读文件 */
+        NSString *tk2 = SDTitleKey(gNowTitle);
+        if (tk2.length && (!gAltKey || ![gAltKey isEqualToString:tk2] || nowT - gAltAt >= 2.0)) {
+            gAltPath = SDScriptPathForTitle(gNowTitle);
+            gAltKey = tk2;
+            gAltAt = nowT;
+        }
+        NSString *alt = (gAltPath && [NSFileManager.defaultManager fileExistsAtPath:gAltPath]) ? gAltPath : nil;
+        if (alt && ![alt isEqualToString:gCachePath]) {
+            NSString *keepPath = gCachePath;
+            SDLoadScript(alt);                  /* 覆盖 gLines / gScriptEp / gScriptCid */
+            int m2 = gLines.count ? SDScriptMatch(info) : -1;
+            if (m2 >= 1) {
+                gCachePath = alt;
+                gCacheMTime = 0;                /* 交给 SDTick：同一个路径不再重载 */
+                gScriptMatch = m2;
+                gWaitScript = NO;               /* 身份已由集号确认，不必再等 */
+                gBadSince = 0;
+                NSLog(@"[sstsdoc] 换集没等到插件切稿，按集名找回 %@（匹配 %d）",
+                      alt.lastPathComponent, m2);
+            } else {
+                gCachePath = keepPath;          /* 不像这一集：退回原来的，照常收起 */
+                SDLoadScript(keepPath);
+                gAltPath = nil;                 /* 别再钉住它，否则插件之后写对了也读不到 */
+            }
+        }
+    }
+    /* ③' 真的等不到：除非集号+标题都确认是同一集，否则认定这份稿属于上一曲。
+     *     但标题重合度很高（≥0.75，通常就是同一集、只是宿主给标题加了后缀）时别杀，
+     *     否则又回到「明明对得上却在 3 秒后收起」。 */
+    BOOL noEpNum = (SDEpNum(gScriptEp ?: @"") == 0 && SDEpNum(gNowTitle ?: @"") == 0);
+    if (waited && gScriptMatch != 2 && !(noEpNum && gScriptOv >= 0.75)) gScriptMatch = -1;
 
     /* ④ 判成「不是这一集」后不立刻藏：同书切集时新文稿约 1 秒内到，立刻藏会闪一下。
      *    已经等满 3 秒的（换曲没新稿）不用再等这 1.5 秒。 */
@@ -830,6 +961,14 @@ static void SDTick(void) {
         gForceScan = NO;
         lastScan = now;
         NSString *p = SDFindLatestScript();
+        /* 按集名另挑过稿时，别被 script_current.json 立刻拉回去：
+         * 那份稿还是上一集的，拉回去就又要等 3 秒、然后收起。标题换了才重新交给 SDFindLatestScript。 */
+        NSString *tkNow = SDTitleKey(gNowTitle);
+        if (gAltPath && gAltKey && tkNow.length && [gAltKey isEqualToString:tkNow] &&
+            gCachePath && [gAltPath isEqualToString:gCachePath] &&
+            [NSFileManager.defaultManager fileExistsAtPath:gAltPath]) {
+            p = gAltPath;
+        }
         double mt = 0;
         if (p) {
             NSDate *d = [NSFileManager.defaultManager attributesOfItemAtPath:p error:NULL][NSFileModificationDate];
