@@ -37,7 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -L --retry 4 --retry-all-errors -o base.ipa \
-            https://github.com/whykang/ssts--Android/releases/download/v5.8/ssts-ios-5.8.1-unsigned.ipa
+            https://github.com/whykang/ssts--Android/releases/download/v6.0/ssts-ios-6.0-unsigned.ipa
           ls -l base.ipa
 
       - name: Inject dylib
@@ -77,16 +77,16 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
-          ( cd work       && zip -qry ../ssts-5.8.1-injected.ipa Payload )
-          ( cd work_clone && zip -qry ../ssts-5.8.1-injected-clone.ipa Payload )
+          ( cd work       && zip -qry ../ssts-6.0-injected.ipa Payload )
+          ( cd work_clone && zip -qry ../ssts-6.0-injected-clone.ipa Payload )
           ls -lh *.ipa
 
       - uses: actions/upload-artifact@v4
         with:
           name: ssts-injected
           path: |
-            ssts-5.8.1-injected.ipa
-            ssts-5.8.1-injected-clone.ipa
+            ssts-6.0-injected.ipa
+            ssts-6.0-injected-clone.ipa
             libsstsdoc.dylib
           if-no-files-found: error
 
@@ -99,6 +99,6 @@ jobs:
           git config user.email "ssts-bot@users.noreply.github.com"
           git checkout --orphan artifacts-tmp
           git rm -rf --cached . >/dev/null
-          git add -f ssts-5.8.1-injected.ipa ssts-5.8.1-injected-clone.ipa libsstsdoc.dylib
+          git add -f ssts-6.0-injected.ipa ssts-6.0-injected-clone.ipa libsstsdoc.dylib
           git commit -q -m "artifacts ${GITHUB_RUN_NUMBER}"
           git push -f origin artifacts-tmp:artifacts

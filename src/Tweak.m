@@ -128,6 +128,9 @@ static BOOL gShowDiag = NO;
 static BOOL gGestureDone = NO;
 static double gCacheMTime = 0;
 
+/* 本版：不再画字幕浮层，改在 App 自己的窗口上挂「文稿」按钮（实现见文件末尾） */
+static void SDDocSetAvail(BOOL on);
+
 /* 浮层位置（归一化中心点，0~1）。长按拖动后写进 NSUserDefaults，重启也保留。 */
 static CGFloat gPosX = 0.5;
 static CGFloat gPosY = 0.50;   // 默认摆在屏幕中线偏上，别压住下面那排播放按钮
@@ -643,9 +646,12 @@ static void SDRender(void) {
      * 诊断开关不参与 —— 否则排查时一开就把隐藏逻辑废掉。 */
     if (gLines.count == 0 || mismatch || noPlay) {
         if (!gWindow.hidden) gWindow.hidden = YES;
+        SDDocSetAvail(NO);
         return;
     }
-    if (gWindow.hidden) gWindow.hidden = NO;
+    /* 字幕浮层停用：有稿就只把播放页那个「文稿」按钮点亮，界面交给正文页自己去画 */
+    if (!gWindow.hidden) gWindow.hidden = YES;
+    SDDocSetAvail(YES);
 
     double dur = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
     double elapsed = SDNum(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
@@ -1076,4 +1082,429 @@ __attribute__((constructor)) static void SDEntry(void) {
     SDInstallHooks();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ SDSetup(); });
+}
+
+/* ======================================================================
+ * 播放页「文稿」按钮 + 全屏跟读页（替代字幕浮层）
+ * ----------------------------------------------------------------------
+ * 浮层那条老路的问题：它是盖在 App 上的一层字，永远不像 App 自己的界面。
+ * 这一版改成：
+ *   1) 在 App 自己的 UIWindow 上挂一个小圆按钮（不是独立窗口，跟着 App 走）；
+ *      有稿 + 在播 才出现，没有就自动消失；
+ *   2) 点按钮 push 一个原生全屏页：整集逐句排版，当前句高亮、自动滚到中间，
+ *      点某一句可以直接跳到那句的位置；右上角可切换跟读 / 字号。
+ * 数据、时间戳、集归属判定全部复用上面那套（gLines / SDIndexAt / gScriptCid）。
+ * ====================================================================== */
+
+static UIButton *gDocBtn = nil;
+static id gDocTarget = nil;
+static id gReaderVC = nil;
+static BOOL gDocOnScreen = NO;
+static CGPoint gDocCenter = {0, 0};
+static BOOL gDocCenterSet = NO;
+static CGFloat gDocFont = 17.5;
+
+static void SDDocSetAvail(BOOL on);
+
+/* App 自己的窗口（排除我们自己的浮层窗口） */
+static UIWindow *SDAppWindow(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (ws.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *w in ws.windows) {
+            if (w == gWindow) continue;
+            if (w.isKeyWindow) return w;
+        }
+        for (UIWindow *w in ws.windows) {
+            if (w == gWindow) continue;
+            if (!w.isHidden && w.windowLevel <= UIWindowLevelNormal + 0.1) return w;
+        }
+    }
+    return nil;
+}
+
+static UIViewController *SDTopViewController(void) {
+    UIViewController *vc = SDAppWindow().rootViewController;
+    if (!vc) return nil;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if ([vc isKindOfClass:[UINavigationController class]])
+        vc = ((UINavigationController *)vc).topViewController ?: vc;
+    if ([vc isKindOfClass:[UITabBarController class]])
+        vc = ((UITabBarController *)vc).selectedViewController ?: vc;
+    return vc;
+}
+
+/* ---------------- 每一句一行 ---------------- */
+@interface SDLineCell : UITableViewCell
+@property (nonatomic, strong) UILabel *lab;
+@end
+
+@implementation SDLineCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)rid {
+    self = [super initWithStyle:style reuseIdentifier:rid];
+    if (self) {
+        self.backgroundColor = UIColor.clearColor;
+        self.contentView.backgroundColor = UIColor.clearColor;
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+        _lab = [[UILabel alloc] initWithFrame:CGRectZero];
+        _lab.numberOfLines = 0;
+        [self.contentView addSubview:_lab];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize s = self.contentView.bounds.size;
+    self.lab.frame = CGRectMake(18.0, 7.0, MAX(0.0, s.width - 36.0), MAX(0.0, s.height - 14.0));
+}
+@end
+
+/* ---------------- 全屏跟读页 ---------------- */
+@interface SDReaderViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UIView *bar;
+@property (nonatomic, strong) UILabel *epLab;
+@property (nonatomic, strong) UIButton *followBtn;
+@property (nonatomic, strong) UIButton *fontBtn;
+@property (nonatomic, strong) UITableView *table;
+@property (nonatomic, strong) NSArray *lines;
+@property (nonatomic, copy) NSString *cid;
+@property (nonatomic, assign) NSInteger cur;
+@property (nonatomic, assign) BOOL follow;
+@property (nonatomic, assign) CGFloat barH;
+@property (nonatomic, strong) NSTimer *tick;
+@end
+
+@implementation SDReaderViewController
+
+- (BOOL)prefersStatusBarHidden { return NO; }
+- (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.07 alpha:1.0];
+    self.lines = gLines ?: @[];
+    self.cid = gScriptCid;
+    self.follow = YES;
+    self.cur = -1;
+
+    _bar = [[UIView alloc] initWithFrame:CGRectZero];
+    _bar.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
+    [self.view addSubview:_bar];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setImage:[UIImage systemImageNamed:@"chevron.left"] forState:UIControlStateNormal];
+    close.tintColor = [UIColor colorWithWhite:0.9 alpha:1.0];
+    [close addTarget:self action:@selector(sdClose) forControlEvents:UIControlEventTouchUpInside];
+    [_bar addSubview:close];
+
+    _epLab = [[UILabel alloc] initWithFrame:CGRectZero];
+    _epLab.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    _epLab.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    _epLab.textAlignment = NSTextAlignmentCenter;
+    _epLab.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_bar addSubview:_epLab];
+
+    _followBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    _followBtn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    _followBtn.tintColor = [UIColor colorWithRed:1.0 green:0.68 blue:0.20 alpha:1.0];
+    [_followBtn addTarget:self action:@selector(sdToggleFollow) forControlEvents:UIControlEventTouchUpInside];
+    [_bar addSubview:_followBtn];
+
+    _fontBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_fontBtn setTitle:@"A" forState:UIControlStateNormal];
+    _fontBtn.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+    _fontBtn.tintColor = [UIColor colorWithWhite:0.9 alpha:1.0];
+    [_fontBtn addTarget:self action:@selector(sdFont) forControlEvents:UIControlEventTouchUpInside];
+    [_bar addSubview:_fontBtn];
+
+    _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    _table.dataSource = self;
+    _table.delegate = self;
+    _table.separatorStyle = UITableViewCellSeparatorStyleNone;
+    _table.backgroundColor = UIColor.clearColor;
+    _table.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    _table.rowHeight = UITableViewAutomaticDimension;
+    _table.estimatedRowHeight = 44.0;
+    _table.contentInset = UIEdgeInsetsMake(6.0, 0.0, 120.0, 0.0);
+    [self.view addSubview:_table];
+
+    /* 关窗按钮要跟着 bar 排版，layout 里再放位置，这里先记下来 */
+    close.accessibilityLabel = @"关闭";
+    close.tag = 101;
+    self.followBtn.tag = 102;
+    self.fontBtn.tag = 103;
+
+    [self sdUpdateFollowTitle];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self sdJumpToCurrent:NO];
+    __weak SDReaderViewController *weakSelf = self;
+    self.tick = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+        [weakSelf sdTick];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.tick forMode:NSRunLoopCommonModes];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.tick invalidate];
+    self.tick = nil;
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    gReaderVC = nil;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize s = self.view.bounds.size;
+    CGFloat top = self.view.safeAreaInsets.top;
+    CGFloat bottom = self.view.safeAreaInsets.bottom;
+    _barH = top + 44.0;
+    _bar.frame = CGRectMake(0, 0, s.width, _barH);
+    UIButton *close = (UIButton *)[_bar viewWithTag:101];
+    close.frame = CGRectMake(6.0, top, 44.0, 44.0);
+    self.fontBtn.frame = CGRectMake(s.width - 44.0, top, 44.0, 44.0);
+    self.followBtn.frame = CGRectMake(s.width - 108.0, top, 64.0, 44.0);
+    self.epLab.frame = CGRectMake(56.0, top, MAX(0.0, s.width - 56.0 - 112.0), 44.0);
+    _table.frame = CGRectMake(0, _barH, s.width, MAX(0.0, s.height - _barH));
+    UIEdgeInsets in = _table.contentInset;
+    in.bottom = 120.0 + bottom;
+    _table.contentInset = in;
+}
+
+- (void)sdClose {
+    [self.tick invalidate];
+    self.tick = nil;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)sdUpdateFollowTitle {
+    [self.followBtn setTitle:(self.follow ? @"跟读中" : @"已暂停") forState:UIControlStateNormal];
+    self.followBtn.tintColor = self.follow
+        ? [UIColor colorWithRed:1.0 green:0.68 blue:0.20 alpha:1.0]
+        : [UIColor colorWithWhite:0.75 alpha:1.0];
+}
+
+- (void)sdToggleFollow {
+    self.follow = !self.follow;
+    [self sdUpdateFollowTitle];
+    if (self.follow) [self sdJumpToCurrent:YES];
+}
+
+- (void)sdFont {
+    gDocFont = (gDocFont >= 23.0) ? 15.0 : (gDocFont + 2.0);
+    [NSUserDefaults.standardUserDefaults setDouble:(double)gDocFont forKey:@"sdDocFont"];
+    [_table reloadData];
+    [self sdJumpToCurrent:NO];
+}
+
+- (void)sdReloadIfNeeded {
+    if ((gScriptCid && ![gScriptCid isEqualToString:(self.cid ?: @"")]) ||
+        (self.lines.count == 0 && gLines.count > 0)) {
+        self.lines = gLines ?: @[];
+        self.cid = gScriptCid;
+        self.cur = -1;
+        [_table reloadData];
+        [self sdJumpToCurrent:NO];
+    }
+    self.epLab.text = gScriptEp.length ? gScriptEp : @"文稿";
+}
+
+- (NSInteger)sdIndexNow {
+    double t = SDCurrentTime() + gLead;
+    AVPlayer *pl = gPlayer;
+    if (!pl || !pl.currentItem) pl = SDFindPlayer();
+    if (pl) {
+        double pt = CMTimeGetSeconds(pl.currentTime);
+        if (isfinite(pt) && pt >= 0) t = pt + gLead;
+    }
+    return SDIndexAt(t);
+}
+
+- (void)sdJumpToCurrent:(BOOL)animated {
+    NSInteger idx = [self sdIndexNow];
+    if (idx < 0 || idx >= (NSInteger)self.lines.count) return;
+    NSInteger old = self.cur;
+    self.cur = idx;
+    if (old >= 0 && old != idx) {
+        [_table reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:old inSection:0]]
+                      withRowAnimation:UITableViewRowAnimationNone];
+    }
+    [_table reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:idx inSection:0]]
+                  withRowAnimation:UITableViewRowAnimationNone];
+    [_table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:idx inSection:0]
+                  atScrollPosition:UITableViewScrollPositionMiddle animated:animated];
+}
+
+- (void)sdTick {
+    [self sdReloadIfNeeded];
+    if (self.lines.count == 0) return;
+    NSInteger idx = [self sdIndexNow];
+    if (idx < 0 || idx >= (NSInteger)self.lines.count) return;
+    if (idx != self.cur) {
+        NSInteger old = self.cur;
+        self.cur = idx;
+        NSMutableArray *paths = [NSMutableArray array];
+        if (old >= 0 && old < (NSInteger)self.lines.count)
+            [paths addObject:[NSIndexPath indexPathForRow:old inSection:0]];
+        [paths addObject:[NSIndexPath indexPathForRow:idx inSection:0]];
+        [_table reloadRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationNone];
+        if (self.follow) {
+            [_table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:idx inSection:0]
+                          atScrollPosition:UITableViewScrollPositionMiddle animated:YES];
+        }
+    }
+}
+
+#pragma mark - table
+
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)self.lines.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    static NSString *rid = @"sdline";
+    SDLineCell *c = [t dequeueReusableCellWithIdentifier:rid];
+    if (!c) c = [[SDLineCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:rid];
+    if (ip.row >= (NSInteger)self.lines.count) return c;
+    NSDictionary *ln = self.lines[ip.row];
+    BOOL isCur = (ip.row == self.cur);
+    c.lab.text = SDStr(ln[@"x"]);
+    c.lab.font = [UIFont systemFontOfSize:gDocFont
+                                  weight:(isCur ? UIFontWeightSemibold : UIFontWeightRegular)];
+    c.lab.textColor = isCur ? [UIColor colorWithRed:1.0 green:0.78 blue:0.26 alpha:1.0]
+                            : [UIColor colorWithWhite:1.0 alpha:0.74];
+    c.contentView.backgroundColor = isCur ? [UIColor colorWithWhite:1.0 alpha:0.06] : UIColor.clearColor;
+    return c;
+}
+
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.row >= (NSInteger)self.lines.count) return;
+    NSDictionary *ln = self.lines[ip.row];
+    double ms = SDNum(ln[@"t"]);
+    AVPlayer *pl = gPlayer;
+    if (!pl || !pl.currentItem) pl = SDFindPlayer();
+    if (pl) [pl seekToTime:CMTimeMakeWithSeconds(ms / 1000.0, 600)];
+    self.cur = ip.row;
+    self.follow = YES;
+    [self sdUpdateFollowTitle];
+    [t reloadData];
+    [t scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionMiddle animated:YES];
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)sv {
+    if (self.follow) {
+        self.follow = NO;
+        [self sdUpdateFollowTitle];
+    }
+}
+@end
+
+/* ---------------- 打开文稿页 ---------------- */
+static void SDOpenDocPage(void) {
+    if (gReaderVC) return;
+    UIViewController *top = SDTopViewController();
+    if (!top) return;
+    SDReaderViewController *r = [[SDReaderViewController alloc] initWithNibName:nil bundle:nil];
+    r.modalPresentationStyle = UIModalPresentationFullScreen;
+    r.modalTransitionStyle = UIModalTransitionStyleCoverVertical;
+    gReaderVC = r;
+    if (gDocBtn) gDocBtn.hidden = YES;
+    [top presentViewController:r animated:YES completion:nil];
+}
+
+/* ---------------- 小圆按钮 ---------------- */
+@interface SDDocTarget : NSObject
+@end
+
+@implementation SDDocTarget
+- (void)sdTapDoc:(UIButton *)b {
+    SDOpenDocPage();
+}
+- (void)sdPanDoc:(UIPanGestureRecognizer *)p {
+    UIView *v = p.view;
+    if (!v.superview) return;
+    if (p.state == UIGestureRecognizerStateBegan) {
+        gDocCenter = v.center;
+        v.alpha = 0.55;
+    } else if (p.state == UIGestureRecognizerStateChanged) {
+        CGPoint d = [p translationInView:v.superview];
+        v.center = CGPointMake(gDocCenter.x + d.x, gDocCenter.y + d.y);
+    } else {
+        v.alpha = 0.92;
+        CGSize ws = v.superview.bounds.size;
+        CGFloat x = MAX(26.0, MIN(ws.width - 26.0, v.center.x));
+        CGFloat y = MAX(60.0, MIN(ws.height - 40.0, v.center.y));
+        v.center = CGPointMake(x, y);
+        gDocCenter = v.center;
+        gDocCenterSet = YES;
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        [ud setDouble:(double)x forKey:@"sdDocCx"];
+        [ud setDouble:(double)y forKey:@"sdDocCy"];
+    }
+}
+@end
+
+static void SDDocBuildButton(void) {
+    if (gDocBtn) return;
+    if (!gDocTarget) gDocTarget = [[SDDocTarget alloc] init];
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(0, 0, 40.0, 40.0);
+    b.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.38];
+    b.layer.cornerRadius = 20.0;
+    b.layer.borderWidth = 0.5;
+    b.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    b.alpha = 0.92;
+    [b setImage:[UIImage systemImageNamed:@"text.alignleft"] forState:UIControlStateNormal];
+    b.tintColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    [b addTarget:gDocTarget action:@selector(sdTapDoc:) forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:gDocTarget action:@selector(sdPanDoc:)];
+    pan.maximumNumberOfTouches = 1;
+    [b addGestureRecognizer:pan];
+    gDocBtn = b;
+
+    if (!gDocCenterSet) {
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        if ([ud objectForKey:@"sdDocCx"]) {
+            gDocCenter = CGPointMake([ud doubleForKey:@"sdDocCx"], [ud doubleForKey:@"sdDocCy"]);
+            gDocCenterSet = YES;
+        }
+    }
+    if ([NSUserDefaults.standardUserDefaults objectForKey:@"sdDocFont"])
+        gDocFont = (CGFloat)[NSUserDefaults.standardUserDefaults doubleForKey:@"sdDocFont"];
+}
+
+/* 由 SDRender 每 0.2 秒驱动：有稿且在播才挂出来。 */
+static void SDDocSetAvail(BOOL on) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ SDDocSetAvail(on); });
+        return;
+    }
+    gDocOnScreen = on;
+    UIWindow *w = SDAppWindow();
+    BOOL usable = on && w && !gReaderVC &&
+                  UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
+                  gLines.count > 0;
+    if (!usable) {
+        if (gDocBtn && !gDocBtn.hidden) gDocBtn.hidden = YES;
+        return;
+    }
+    SDDocBuildButton();
+    if (gDocBtn.superview != w) {
+        [gDocBtn removeFromSuperview];
+        [w addSubview:gDocBtn];
+    }
+    if (!gDocCenterSet) {
+        CGFloat top = w.safeAreaInsets.top;
+        gDocCenter = CGPointMake(w.bounds.size.width - 34.0, top + 62.0);
+        gDocCenterSet = YES;
+    }
+    gDocBtn.center = gDocCenter;
+    if (gDocBtn.hidden) gDocBtn.hidden = NO;
+    if (w.subviews.lastObject != gDocBtn) [w bringSubviewToFront:gDocBtn];
 }
