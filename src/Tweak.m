@@ -1146,9 +1146,17 @@ static UIViewController *SDTopViewController(void) {
     if (self) {
         self.backgroundColor = UIColor.clearColor;
         self.contentView.backgroundColor = UIColor.clearColor;
+        /* 行高由外部精确算出，文本一旦算多就会溢出到相邻行（表现为拖影/文字重叠），
+           所以这里必须裁掉，绝不能让 UILabel 往 cell 外面画。 */
+        self.contentView.clipsToBounds = YES;
+        self.clipsToBounds = YES;
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         _lab = [[UILabel alloc] initWithFrame:CGRectZero];
         _lab.numberOfLines = 0;
+        /* 默认是 TruncatingTail，行高不够就会把整段压成「赵主任一定要第一时间出现在…」，
+           长句必须按词换行。 */
+        _lab.lineBreakMode = NSLineBreakByWordWrapping;
+        _lab.clipsToBounds = YES;
         [self.contentView addSubview:_lab];
     }
     return self;
@@ -1180,11 +1188,13 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, strong) UILabel *dLab;
 @property (nonatomic, strong) UIButton *playBtn;
 @property (nonatomic, strong) NSArray *lines;
+@property (nonatomic, strong) NSMutableDictionary *heights;
 @property (nonatomic, copy) NSString *cid;
 @property (nonatomic, assign) NSInteger cur;
 @property (nonatomic, assign) BOOL follow;
 @property (nonatomic, assign) BOOL scrubbing;
 @property (nonatomic, assign) CGFloat barH;
+@property (nonatomic, assign) CGFloat lastW;
 @property (nonatomic, strong) NSTimer *tick;
 @end
 
@@ -1198,8 +1208,11 @@ static NSString *SDTimeStr(double t) {
 - (void)sdJumpNow;
 - (void)sdReloadScript;
 - (NSInteger)sdIndexNow;
+- (CGFloat)sdHeightForRow:(NSInteger)row;
+- (void)sdDropHeights;
 - (double)sdDuration;
 - (void)sdApplyIndex:(NSInteger)idx animated:(BOOL)animated;
+- (void)sdCenterRow:(NSInteger)row animated:(BOOL)animated;
 - (void)sdTick;
 - (void)sdSlide;
 - (void)sdSlideEnd;
@@ -1256,8 +1269,11 @@ static NSString *SDTimeStr(double t) {
     _table.separatorStyle = UITableViewCellSeparatorStyleNone;
     _table.backgroundColor = UIColor.clearColor;
     _table.indicatorStyle = UIScrollViewIndicatorStyleWhite;
-    _table.rowHeight = UITableViewAutomaticDimension;
-    _table.estimatedRowHeight = 40.0;
+    /* 之前用 UITableViewAutomaticDimension + estimatedRowHeight，但 SDLineCell 是纯
+       frame 布局、没有 Auto Layout 约束，系统算不出真实高度 → 全部退回估算的 40pt，
+       长句被压成一行并截成「…」。现在改成下面 heightForRow 自己量文本。 */
+    _table.rowHeight = 44.0;
+    self.heights = [NSMutableDictionary dictionary];
     [self.view addSubview:_table];
 
     /* 底部播放条：进度、时间、播放/暂停（点进度可拖动定位） */
@@ -1346,6 +1362,16 @@ static NSString *SDTimeStr(double t) {
     in.bottom = 140.0;
     _table.contentInset = in;
     _table.scrollIndicatorInsets = UIEdgeInsetsMake(0, 0, 60.0, 0);
+
+    /* 宽度变了（转屏）行高就得重算，否则按旧宽度换的行会留白或被裁 */
+    if (self.lastW > 1.0 && fabs(self.lastW - s.width) > 0.5) {
+        [self sdDropHeights];
+        __weak SDReaderViewController *ws = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [ws.table reloadData];
+        });
+    }
+    self.lastW = s.width;
 }
 
 - (void)sdClose {
@@ -1359,6 +1385,7 @@ static NSString *SDTimeStr(double t) {
 - (void)sdFontStep:(CGFloat)d {
     gDocFont = MAX(14.0, MIN(26.0, gDocFont + d));
     [NSUserDefaults.standardUserDefaults setDouble:(double)gDocFont forKey:@"sdDocFont"];
+    [self sdDropHeights];
     [_table reloadData];
     [self sdJumpNow];
 }
@@ -1374,6 +1401,7 @@ static NSString *SDTimeStr(double t) {
     self.lines = gLines ?: @[];
     self.cid = gScriptCid;
     self.cur = -1;
+    [self sdDropHeights];
     [_table reloadData];
     self.epLab.text = (gScriptEp.length ? gScriptEp : @"文稿");
 }
@@ -1398,19 +1426,36 @@ static NSString *SDTimeStr(double t) {
     return gDur;
 }
 
+/* 只在当前句真的离开「居中带」时才滚动：每 0.25s 都发一次 animated 滚动会让动画
+   排队叠加（屏幕上一顿一顿、还留残影）。带内不动，出带才补一次。 */
+- (void)sdCenterRow:(NSInteger)row animated:(BOOL)animated {
+    NSIndexPath *ip = [NSIndexPath indexPathForRow:row inSection:0];
+    CGRect r = [_table rectForRowAtIndexPath:ip];
+    if (CGRectIsEmpty(r)) {
+        [_table scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionMiddle animated:animated];
+        return;
+    }
+    CGFloat y = r.origin.y - _table.contentOffset.y;
+    CGFloat mid = (_table.bounds.size.height - r.size.height) / 2.0;
+    CGFloat band = MAX(40.0, r.size.height);
+    if (y >= mid - band && y <= mid + band) return;
+    [_table scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionMiddle animated:animated];
+}
+
 - (void)sdApplyIndex:(NSInteger)idx animated:(BOOL)animated {
     if (idx < 0 || idx >= (NSInteger)self.lines.count) return;
     NSInteger old = self.cur;
+    if (old == idx) {
+        if (self.follow) [self sdCenterRow:idx animated:NO];
+        return;
+    }
     self.cur = idx;
     NSMutableArray *paths = [NSMutableArray array];
-    if (old >= 0 && old < (NSInteger)self.lines.count && old != idx)
+    if (old >= 0 && old < (NSInteger)self.lines.count)
         [paths addObject:[NSIndexPath indexPathForRow:old inSection:0]];
     [paths addObject:[NSIndexPath indexPathForRow:idx inSection:0]];
     [_table reloadRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationNone];
-    if (self.follow) {
-        [_table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:idx inSection:0]
-                      atScrollPosition:UITableViewScrollPositionMiddle animated:animated];
-    }
+    if (self.follow) [self sdCenterRow:idx animated:animated];
 }
 
 - (void)sdTick {
@@ -1420,7 +1465,7 @@ static NSString *SDTimeStr(double t) {
         [self sdJumpNow];
     }
     NSInteger idx = [self sdIndexNow];
-    if (idx >= 0 && idx != self.cur) [self sdApplyIndex:idx animated:YES];
+    if (idx >= 0 && idx != self.cur) [self sdApplyIndex:idx animated:NO];
 
     double dur = [self sdDuration];
     if (!self.scrubbing) {
@@ -1468,8 +1513,40 @@ static NSString *SDTimeStr(double t) {
 
 #pragma mark - table
 
+/* 量一行的真实高度并缓存：长句按词换行后可能三四行，绝不能截断成「…」。
+   用 semibold（当前句的字重）量，保证普通行与高亮行高度一致 —— 高亮/取消高亮时
+   行高不会跳变，滚动也就不会出现残影。 */
+- (CGFloat)sdHeightForRow:(NSInteger)row {
+    if (row < 0 || row >= (NSInteger)self.lines.count) return 44.0;
+    NSNumber *hit = self.heights[@(row)];
+    if (hit) return (CGFloat)hit.doubleValue;
+    NSString *txt = SDStr([self.lines[(NSUInteger)row] objectForKey:@"x"]);
+    /* 布局还没跑完时 table 宽度是 0，此时量出来的行高全是错的，绝不能写进缓存
+       （否则整页都会按 60pt 宽换行）。宽度没就绪就只给个临时值。 */
+    CGFloat vw = _table.bounds.size.width - 36.0;
+    BOOL measurable = (vw >= 80.0);
+    CGFloat w = measurable ? vw : 284.0;
+    UIFont *f = [UIFont systemFontOfSize:gDocFont weight:UIFontWeightSemibold];
+    CGRect r = [txt boundingRectWithSize:CGSizeMake(w, CGFLOAT_MAX)
+                                 options:(NSStringDrawingUsesLineFragmentOrigin |
+                                          NSStringDrawingUsesFontLeading)
+                              attributes:@{NSFontAttributeName : f}
+                                 context:nil];
+    CGFloat h = MAX(44.0, ceil(r.size.height) + 14.0);
+    if (measurable) self.heights[@(row)] = @(h);
+    return h;
+}
+
+- (void)sdDropHeights {
+    [self.heights removeAllObjects];
+}
+
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
     return (NSInteger)self.lines.count;
+}
+
+- (CGFloat)tableView:(UITableView *)t heightForRowAtIndexPath:(NSIndexPath *)ip {
+    return [self sdHeightForRow:ip.row];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
@@ -1482,7 +1559,8 @@ static NSString *SDTimeStr(double t) {
     c.lab.text = SDStr(ln[@"x"]);
     c.lab.font = [UIFont systemFontOfSize:gDocFont
                                   weight:(isCur ? UIFontWeightSemibold : UIFontWeightRegular)];
-    c.lab.textColor = isCur ? [UIColor colorWithRed:1.0 green:0.45 blue:0.30 alpha:1.0]
+    /* 当前句用柔和的淡蓝（#8CC0FF 一档），比原来的橙红柔和、久看不刺眼 */
+    c.lab.textColor = isCur ? [UIColor colorWithRed:0.55 green:0.78 blue:1.0 alpha:1.0]
                             : [UIColor colorWithWhite:1.0 alpha:0.72];
     c.contentView.backgroundColor = UIColor.clearColor;
     return c;
