@@ -1206,7 +1206,8 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) NSInteger cur;
 @property (nonatomic, assign) BOOL follow;
 @property (nonatomic, assign) BOOL scrubbing;
-@property (nonatomic, assign) NSInteger seekGen;
+@property (nonatomic, assign) double scrubUntil;   // scrubbing 的自动过期时刻（CACurrentMediaTime）
+@property (nonatomic, assign) double seekTarget;   // 待确认落地的 seek 目标，<0 表示没有
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
 @property (nonatomic, strong) CADisplayLink *link;
@@ -1238,6 +1239,7 @@ static NSString *SDTimeStr(double t) {
 - (void)sdTick;
 - (void)sdSlide;
 - (void)sdSlideEnd;
+- (void)sdUnlockIfExpired;
 - (void)sdSeekToTime:(double)t;
 - (void)sdTogglePlay;
 @end
@@ -1547,6 +1549,7 @@ static NSString *SDTimeStr(double t) {
 }
 
 - (void)sdFrame:(CADisplayLink *)link {
+    [self sdUnlockIfExpired];
     if (!self.follow || self.scrubbing) return;
     if (self.lines.count == 0) return;
     [self sdShowPos:[self sdPosNow]];
@@ -1571,11 +1574,14 @@ static NSString *SDTimeStr(double t) {
         [self sdReloadScript];
         [self sdJumpNow];
     }
+    [self sdUnlockIfExpired];
     NSInteger idx = [self sdIndexNow];
     /* 拖动进度条期间以滑块为准，别让播放器的旧时间把高亮抢回去 */
     if (!self.scrubbing && idx >= 0 && idx != self.cur) [self sdApplyIndex:idx animated:NO];
 
     double dur = [self sdDuration];
+    /* 时间/时长文字无论是否在拖动都要刷新：之前整块被 scrubbing 挡住，
+       一旦锁没解开，松开手指后时间就「停住不走」了。 */
     if (!self.scrubbing) {
         double t = SDCurrentTime();
         AVPlayer *pl = gPlayer;
@@ -1585,8 +1591,8 @@ static NSString *SDTimeStr(double t) {
         }
         if (dur > 1) _slider.value = (float)MAX(0.0, MIN(1.0, t / dur));
         _tLab.text = SDTimeStr(t);
-        _dLab.text = (dur > 0) ? SDTimeStr(dur) : @"--:--";
     }
+    _dLab.text = (dur > 0) ? SDTimeStr(dur) : @"--:--";
     AVPlayer *pl2 = gPlayer;
     BOOL playing = (pl2 && pl2.rate > 0.01f);
     NSString *img = playing ? @"pause.fill" : @"play.fill";
@@ -1602,7 +1608,10 @@ static NSString *SDTimeStr(double t) {
 - (void)sdSlide {
     self.scrubbing = YES;
     self.follow = YES;
-    self.seekGen++;   // 作废上一次还没回来的 seek 回调
+    self.seekTarget = -1.0;
+    /* 手指按住期间由 sdUnlockIfExpired 里的 _slider.isTracking 续命；
+       手指不在滑块上（点一下轨道那种）只锁 0.35s，别让文稿白停一拍 */
+    self.scrubUntil = CACurrentMediaTime() + (_slider.isTracking ? 1.5 : 0.35);
     double dur = [self sdDuration];
     if (dur <= 1.0) return;
     double t = dur * MAX(0.0, MIN(1.0, (double)_slider.value));
@@ -1614,11 +1623,44 @@ static NSString *SDTimeStr(double t) {
     double dur = [self sdDuration];
     if (dur <= 1.0) {
         self.scrubbing = NO;
+        self.seekTarget = -1.0;
         return;
     }
     double t = dur * MAX(0.0, MIN(1.0, (double)_slider.value));
     _tLab.text = SDTimeStr(t);
     [self sdSeekToTime:t];
+}
+
+/* scrubbing 只应该覆盖「手指按住」和「seek 还没落地」这两段时间。
+   旧实现只靠 seek 回调清除，回调一旦被后续 valueChanged 作的代次废掉就永远停在 YES：
+   时间不走、文稿不动、音频自己照播 —— 正是「松开后时间显示不走了」这个现象。
+   现在改成自动过期 + seek 落地即解，任何异常都不会再卡住。 */
+- (void)sdUnlockIfExpired {
+    double now = CACurrentMediaTime();
+    /* 手指还按在滑块上：保持预览，并把过期时刻往后推 */
+    if (_slider.isTracking) {
+        self.scrubbing = YES;
+        self.scrubUntil = now + 1.5;
+        return;
+    }
+    if (!self.scrubbing) return;
+    if (self.seekTarget >= 0.0) {
+        AVPlayer *pl = gPlayer;
+        if (!pl || !pl.currentItem) pl = SDFindPlayer();
+        if (pl && pl.currentItem) {
+            double pt = CMTimeGetSeconds(pl.currentTime);
+            /* 播放器时间已经到目标附近 = seek 真的落地了，立刻恢复跟随 */
+            if (isfinite(pt) && fabs(pt - self.seekTarget) < 0.8) {
+                self.scrubbing = NO;
+                self.seekTarget = -1.0;
+                return;
+            }
+        }
+    }
+    if (now >= self.scrubUntil) {
+        self.scrubbing = NO;
+        self.seekTarget = -1.0;
+    }
 }
 
 /* 统一的「跳到某个时间」：先按目标时间把文稿摆好，再等 seek 真正生效才放开逐帧跟随。
@@ -1627,27 +1669,27 @@ static NSString *SDTimeStr(double t) {
     AVPlayer *pl = gPlayer;
     if (!pl || !pl.currentItem) pl = SDFindPlayer();
     self.follow = YES;
-    self.scrubbing = YES;
-    NSInteger gen = ++self.seekGen;
     [self sdShowPos:[self sdPosAtTime:t]];
     if (!pl) {
         self.scrubbing = NO;
+        self.seekTarget = -1.0;
+        _tLab.text = SDTimeStr(t);
         return;
     }
+    self.scrubbing = YES;
+    self.seekTarget = t;
+    self.scrubUntil = CACurrentMediaTime() + 2.5;
+    _tLab.text = SDTimeStr(t);
     __weak SDReaderViewController *ws = self;
+    /* 网络流上用零容差 seek 会强制从精确字节位置重新下载，慢到卡住；
+       给 0.25s 容差，落到附近就够准，文稿是按句对齐的。 */
     [pl seekToTime:CMTimeMakeWithSeconds(t, 600)
-   toleranceBefore:kCMTimeZero
-    toleranceAfter:kCMTimeZero
+   toleranceBefore:CMTimeMake(1, 4)
+    toleranceAfter:CMTimeMake(1, 4)
   completionHandler:^(BOOL finished) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (ws.seekGen == gen) ws.scrubbing = NO;
-        });
+        dispatch_async(dispatch_get_main_queue(), ^{ [ws sdUnlockIfExpired]; });
     }];
-    /* seek 回调万一不来，1.5s 后也放开，别永远卡在预览态 */
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (ws.seekGen == gen) ws.scrubbing = NO;
-    });
+    /* 回调万一不来，2.5s 后由 sdUnlockIfExpired 的期限兜底，不会再卡死 */
 }
 
 - (void)sdTogglePlay {
