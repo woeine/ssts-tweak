@@ -1215,6 +1215,9 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) CGFloat anchorA;     // 当前句行中线（表格真实坐标）
 @property (nonatomic, assign) CGFloat anchorB;     // 下一句行中线
 @property (nonatomic, assign) NSInteger anchorRow; // 锚点对应的行号，-1 表示不可用
+@property (nonatomic, strong) UILabel *dbgLab;     // 诊断条：点一下隐藏，点原位再叫回来
+@property (nonatomic, assign) BOOL hudOn;          // 诊断条是否显示（记住上次选择）
+@property (nonatomic, assign) NSInteger tickN;
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
 @property (nonatomic, strong) CADisplayLink *link;
@@ -1253,6 +1256,7 @@ static NSString *SDTimeStr(double t) {
 - (void)sdSeekToTime:(double)t;
 - (void)sdTogglePlay;
 - (void)sdSyncPlayIcon;
+- (void)sdHudTap;
 @end
 
 @implementation SDReaderViewController
@@ -1347,6 +1351,19 @@ static NSString *SDTimeStr(double t) {
     _playBtn.tintColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.28 alpha:1.0];
     [_playBtn addTarget:self action:@selector(sdTogglePlay) forControlEvents:UIControlEventTouchUpInside];
     [_playBar addSubview:_playBtn];
+
+    /* 诊断条（调试用，平时可以点掉）：点它一下就地隐藏，再点同一位置叫回来。
+       隐藏后只剩一条 44×30 的透明热区留在原位，所以「点原位」仍然有效。 */
+    self.hudOn = [NSUserDefaults.standardUserDefaults objectForKey:@"sdHudOn"]
+                     ? [NSUserDefaults.standardUserDefaults boolForKey:@"sdHudOn"]
+                     : YES;
+    _dbgLab = [[UILabel alloc] initWithFrame:CGRectZero];
+    _dbgLab.numberOfLines = 2;
+    _dbgLab.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightRegular];
+    _dbgLab.userInteractionEnabled = YES;
+    [_dbgLab addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                        action:@selector(sdHudTap)]];
+    [self.view addSubview:_dbgLab];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1413,6 +1430,16 @@ static NSString *SDTimeStr(double t) {
     _playBtn.frame = CGRectMake((s.width - 52.0) / 2.0, 44.0, 52.0, 44.0);
 
     _table.frame = CGRectMake(0, _barH, s.width, MAX(0.0, s.height - _barH - pbH));
+    if (self.hudOn) {
+        _dbgLab.frame = CGRectMake(0, s.height - pbH - 30.0, s.width, 30.0);
+        _dbgLab.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
+        _dbgLab.textColor = [UIColor colorWithRed:0.55 green:0.78 blue:1.0 alpha:0.95];
+    } else {
+        _dbgLab.frame = CGRectMake(0, s.height - pbH - 30.0, 44.0, 30.0);
+        _dbgLab.backgroundColor = UIColor.clearColor;
+        _dbgLab.text = nil;
+    }
+    [self.view bringSubviewToFront:_dbgLab];
     UIEdgeInsets in = _table.contentInset;
     in.top = 6.0;
     in.bottom = 140.0;
@@ -1677,6 +1704,28 @@ static NSString *SDTimeStr(double t) {
     }
     _dLab.text = (dur > 0) ? SDTimeStr(dur) : @"--:--";
 
+    /* 诊断条：点一下隐藏后就不再刷文字（省点事），点原位再叫回来 */
+    if (self.hudOn) {
+        self.tickN++;
+        if (self.tickN % 4 == 0) {
+            double dbgT = SDCurrentTime();
+            AVPlayer *dp = gPlayer;
+            if (!dp || !dp.currentItem) dp = SDFindPlayer();
+            if (dp && dp.currentItem) {
+                double pt = CMTimeGetSeconds(dp.currentTime);
+                if (isfinite(pt) && pt >= 0) dbgT = pt;
+            }
+            NSInteger ci = (self.cur >= 0 && self.cur < (NSInteger)self.lines.count) ? self.cur : 0;
+            double rectMid = [self sdRowMid:ci fallback:-1.0];
+            _dbgLab.text = [NSString stringWithFormat:
+                @"t=%.1f i=%ld n=%ld w=%.0f ar=%ld\na=%.0f b=%.0f r=%.0f off=%.0f cs=%.0f cH=%.0f f=%d s=%d",
+                dbgT, (long)ci, (long)self.lines.count, _table.bounds.size.width,
+                (long)self.anchorRow, self.anchorA, self.anchorB, rectMid,
+                _table.contentOffset.y, _table.contentSize.height, self.contentH,
+                (int)self.follow, (int)self.scrubbing];
+        }
+    }
+
     AVPlayer *pl2 = gPlayer;
     BOOL playing = (pl2 && pl2.rate > 0.01f);
     NSString *img = playing ? @"pause.fill" : @"play.fill";
@@ -1685,6 +1734,18 @@ static NSString *SDTimeStr(double t) {
     if (![[_playBtn imageForState:UIControlStateNormal] isEqual:[UIImage systemImageNamed:img withConfiguration:pcfg]]) {
         [_playBtn setImage:[UIImage systemImageNamed:img withConfiguration:pcfg] forState:UIControlStateNormal];
     }
+}
+
+/* 诊断条：点一下隐藏、再点一下打开（隐藏时留一条 44×30 的透明热区在原位，
+   和以前浮层「点一下收起、点原位再现」的手感一致），状态记进 NSUserDefaults。 */
+- (void)sdHudTap {
+    self.hudOn = !self.hudOn;
+    [NSUserDefaults.standardUserDefaults setBool:self.hudOn forKey:@"sdHudOn"];
+    if (!self.hudOn) {
+        _dbgLab.text = nil;
+    }
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
 }
 
 /* 拖动中只做预览：文稿实时跟着滑块走，音频等松手才 seek。
