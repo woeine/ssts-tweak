@@ -1193,6 +1193,7 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) NSInteger cur;
 @property (nonatomic, assign) BOOL follow;
 @property (nonatomic, assign) BOOL scrubbing;
+@property (nonatomic, assign) NSInteger seekGen;
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
 @property (nonatomic, strong) CADisplayLink *link;
@@ -1214,7 +1215,9 @@ static NSString *SDTimeStr(double t) {
 - (CGFloat)sdHeightForRow:(NSInteger)row;
 - (void)sdDropHeights;
 - (void)sdBuildMids;
+- (double)sdPosAtTime:(double)t;
 - (double)sdPosNow;
+- (void)sdShowPos:(double)pos;
 - (CGFloat)sdOffsetForPos:(double)pos;
 - (void)sdFrame:(CADisplayLink *)link;
 - (double)sdDuration;
@@ -1222,7 +1225,7 @@ static NSString *SDTimeStr(double t) {
 - (void)sdTick;
 - (void)sdSlide;
 - (void)sdSlideEnd;
-- (void)sdSeekTo:(double)ratio;
+- (void)sdSeekToTime:(double)t;
 - (void)sdTogglePlay;
 @end
 
@@ -1459,18 +1462,12 @@ static NSString *SDTimeStr(double t) {
     self.contentH = y;
 }
 
-/* 当前播放时间 → 小数行号：正在读第 i 句时，随着时间在 t_i..t_{i+1} 之间推进，
-   返回值从 i 匀速走到 i+1，屏幕上的滚动就是等速的，不会一跳一行。 */
-- (double)sdPosNow {
+/* 某个时刻 → 小数行号。与播放器无关：拖动进度条时就用它做实时预览，
+   所以「拖动进度」和「实际播放」算出来的位置一定是同一套逻辑。 */
+- (double)sdPosAtTime:(double)t {
     NSInteger n = (NSInteger)self.lines.count;
     if (n == 0) return -1.0;
-    double t = SDCurrentTime() + gLead;
-    AVPlayer *pl = gPlayer;
-    if (!pl || !pl.currentItem) pl = SDFindPlayer();
-    if (pl && pl.currentItem) {
-        double pt = CMTimeGetSeconds(pl.currentTime);
-        if (isfinite(pt) && pt >= 0) t = pt + gLead;
-    }
+    t += gLead;
     NSInteger idx = SDIndexAt(t);
     if (idx < 0) return -1.0;
     double t0 = SDNum(self.lines[(NSUInteger)idx][@"t"]) / 1000.0;
@@ -1481,6 +1478,18 @@ static NSString *SDTimeStr(double t) {
     if (f < 0.0) f = 0.0;
     if (f > 1.0) f = 1.0;
     return (double)idx + f;
+}
+
+- (double)sdPosNow {
+    AVPlayer *pl = gPlayer;
+    if (!pl || !pl.currentItem) pl = SDFindPlayer();
+    double t = -1.0;
+    if (pl && pl.currentItem) {
+        double pt = CMTimeGetSeconds(pl.currentTime);
+        if (isfinite(pt) && pt >= 0) t = pt;
+    }
+    if (t < 0.0) t = SDCurrentTime();
+    return [self sdPosAtTime:t];
 }
 
 /* 小数行号 → 让「那一行」停在表格正中的 contentOffset.y */
@@ -1504,16 +1513,14 @@ static NSString *SDTimeStr(double t) {
     return MAX(minY, MIN(maxY, mid - h / 2.0));
 }
 
-- (void)sdFrame:(CADisplayLink *)link {
-    if (!self.follow || self.scrubbing) return;
-    if (self.lines.count == 0) return;
+/* 把「某个小数行号」落到屏幕上：换高亮 + 把它摆到正中。
+   逐帧跟随和拖动进度条预览都走这一个入口，两条路径不会各算一套。 */
+- (void)sdShowPos:(double)pos {
+    if (pos < 0.0 || self.lines.count == 0) return;
     if ((NSInteger)self.mids.count != (NSInteger)self.lines.count) {
         if (_table.bounds.size.width < 80.0) return;
         [self sdBuildMids];
     }
-    double pos = [self sdPosNow];
-    if (pos < 0.0) return;
-    /* 高亮也逐帧判：0.25s 定时器最多会晚 250ms 才换色，和已经滚上去的字看着不同步 */
     NSInteger idx = (NSInteger)floor(pos);
     if (idx != self.cur) [self sdApplyIndex:idx animated:NO];
     CGFloat y = [self sdOffsetForPos:pos];
@@ -1522,6 +1529,12 @@ static NSString *SDTimeStr(double t) {
     [CATransaction setDisableActions:YES];
     _table.contentOffset = CGPointMake(_table.contentOffset.x, y);
     [CATransaction commit];
+}
+
+- (void)sdFrame:(CADisplayLink *)link {
+    if (!self.follow || self.scrubbing) return;
+    if (self.lines.count == 0) return;
+    [self sdShowPos:[self sdPosNow]];
 }
 
 - (void)sdApplyIndex:(NSInteger)idx animated:(BOOL)animated {
@@ -1544,7 +1557,8 @@ static NSString *SDTimeStr(double t) {
         [self sdJumpNow];
     }
     NSInteger idx = [self sdIndexNow];
-    if (idx >= 0 && idx != self.cur) [self sdApplyIndex:idx animated:NO];
+    /* 拖动进度条期间以滑块为准，别让播放器的旧时间把高亮抢回去 */
+    if (!self.scrubbing && idx >= 0 && idx != self.cur) [self sdApplyIndex:idx animated:NO];
 
     double dur = [self sdDuration];
     if (!self.scrubbing) {
@@ -1568,19 +1582,57 @@ static NSString *SDTimeStr(double t) {
     }
 }
 
-- (void)sdSlide { self.scrubbing = YES; }
-- (void)sdSlideEnd {
-    self.scrubbing = NO;
-    [self sdSeekTo:self.slider.value];
-}
-- (void)sdSeekTo:(double)ratio {
+/* 拖动中只做预览：文稿实时跟着滑块走，音频等松手才 seek。
+   以前拖动时文稿不动、松手后又立刻把滑块弹回旧进度，看着就是「乱了」。 */
+- (void)sdSlide {
+    self.scrubbing = YES;
+    self.follow = YES;
+    self.seekGen++;   // 作废上一次还没回来的 seek 回调
     double dur = [self sdDuration];
-    if (dur <= 1) return;
+    if (dur <= 1.0) return;
+    double t = dur * MAX(0.0, MIN(1.0, (double)_slider.value));
+    _tLab.text = SDTimeStr(t);
+    [self sdShowPos:[self sdPosAtTime:t]];
+}
+
+- (void)sdSlideEnd {
+    double dur = [self sdDuration];
+    if (dur <= 1.0) {
+        self.scrubbing = NO;
+        return;
+    }
+    double t = dur * MAX(0.0, MIN(1.0, (double)_slider.value));
+    _tLab.text = SDTimeStr(t);
+    [self sdSeekToTime:t];
+}
+
+/* 统一的「跳到某个时间」：先按目标时间把文稿摆好，再等 seek 真正生效才放开逐帧跟随。
+   否则播放器还停在旧时间，逐帧跟随会立刻把文稿拉回原处（拖进度条/点句子都踩这个坑）。 */
+- (void)sdSeekToTime:(double)t {
     AVPlayer *pl = gPlayer;
     if (!pl || !pl.currentItem) pl = SDFindPlayer();
-    if (!pl) return;
-    [pl seekToTime:CMTimeMakeWithSeconds(dur * MAX(0.0, MIN(1.0, ratio)), 600)];
     self.follow = YES;
+    self.scrubbing = YES;
+    NSInteger gen = ++self.seekGen;
+    [self sdShowPos:[self sdPosAtTime:t]];
+    if (!pl) {
+        self.scrubbing = NO;
+        return;
+    }
+    __weak SDReaderViewController *ws = self;
+    [pl seekToTime:CMTimeMakeWithSeconds(t, 600)
+   toleranceBefore:kCMTimeZero
+    toleranceAfter:kCMTimeZero
+  completionHandler:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ws.seekGen == gen) ws.scrubbing = NO;
+        });
+    }];
+    /* seek 回调万一不来，1.5s 后也放开，别永远卡在预览态 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (ws.seekGen == gen) ws.scrubbing = NO;
+    });
 }
 
 - (void)sdTogglePlay {
@@ -1650,12 +1702,8 @@ static NSString *SDTimeStr(double t) {
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
     if (ip.row >= (NSInteger)self.lines.count) return;
     NSDictionary *ln = self.lines[ip.row];
-    double ms = SDNum(ln[@"t"]);
-    AVPlayer *pl = gPlayer;
-    if (!pl || !pl.currentItem) pl = SDFindPlayer();
-    if (pl) [pl seekToTime:CMTimeMakeWithSeconds(ms / 1000.0, 600)];
-    self.follow = YES;
-    [self sdApplyIndex:ip.row animated:YES];
+    /* 点句跳转也走统一入口：先摆文稿、等 seek 生效再放开跟随 */
+    [self sdSeekToTime:SDNum(ln[@"t"]) / 1000.0];
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)sv {
