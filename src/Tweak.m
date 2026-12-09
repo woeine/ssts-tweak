@@ -1169,6 +1169,19 @@ static UIViewController *SDTopViewController(void) {
 @end
 
 /* ---------------- 全屏跟读页（顶部栏 + 正文 + 底部播放条） ---------------- */
+/* 句内进度 f（0~1）→ 滚动份额。
+   以前是整句线性推进，结果当前句从「正中」一路飘到屏幕上方 1~1.5 行处（段落越长飘得越远），
+   一眼看去像是文稿跑到读音前面去了。现在让它大段时间钉在中间，只在句子末尾 22% 里
+   用缓入缓出把下一句带上来：既没有跳行，也不会一直往上飘。 */
+static double SDGlide(double f) {
+    const double start = 0.78;
+    if (f <= start) return 0.0;
+    double u = (f - start) / (1.0 - start);
+    if (u > 1.0) u = 1.0;
+    if (u < 0.0) u = 0.0;
+    return u * u * (3.0 - 2.0 * u);   // smoothstep：起止速度为 0，没有顿挫
+}
+
 static NSString *SDTimeStr(double t) {
     if (!isfinite(t) || t < 0) t = 0;
     int s = (int)(t + 0.5);
@@ -1504,8 +1517,10 @@ static NSString *SDTimeStr(double t) {
     if (f < 0.0) f = 0.0;
     if (f > 1.0) f = 1.0;
     CGFloat mid = [self.mids[(NSUInteger)i] doubleValue];
-    if (i + 1 < n)
-        mid += (CGFloat)f * ([self.mids[(NSUInteger)(i + 1)] doubleValue] - mid);
+    if (i + 1 < n) {
+        double g = SDGlide(f);
+        mid += (CGFloat)g * ([self.mids[(NSUInteger)(i + 1)] doubleValue] - mid);
+    }
     CGFloat h = _table.bounds.size.height;
     CGFloat minY = -_table.contentInset.top;
     CGFloat maxY = self.contentH + _table.contentInset.bottom - h;
