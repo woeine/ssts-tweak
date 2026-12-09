@@ -55,30 +55,18 @@ jobs:
             @executable_path/Frameworks/libsstsdoc.dylib "$APP/ssts"
           otool -L "$APP/ssts" | grep -i sstsdoc || true
 
-      # 改包名做共存版：与原版 com.wang.ssts 不冲突，可同时安装
-      # （IPA 内无 App Group / URL Scheme / 硬编码 bundle id，改包名不会互相干扰）
-      - name: Clone bundle id
-        run: |
-          set -euo pipefail
-          rm -rf work_clone && cp -R work work_clone
-          python3 -c "import plistlib;p='work_clone/Payload/ssts.app/Info.plist';d=plistlib.load(open(p,'rb'));d['CFBundleIdentifier']='com.wang.ssts.doc';d['CFBundleDisplayName']='\u968f\u8eab\u542c\u4e66\u00b7\u6d4b\u8bd5';d['CFBundleName']='sstsdoc';plistlib.dump(d,open(p,'wb'),fmt=plistlib.FMT_BINARY);print('clone bid ok:',d['CFBundleIdentifier'])"
-
       - name: Ad-hoc sign
         run: |
           set -euo pipefail
-          for d in work work_clone; do
-            APP="$d/Payload/ssts.app"
-            codesign -f -s - "$APP/Frameworks/libsstsdoc.dylib"
-            codesign -f -s - "$APP"
-          done
-          codesign -dv work/Payload/ssts.app 2>&1 | head -4
-          codesign -dv work_clone/Payload/ssts.app 2>&1 | head -4
+          APP="work/Payload/ssts.app"
+          codesign -f -s - "$APP/Frameworks/libsstsdoc.dylib"
+          codesign -f -s - "$APP"
+          codesign -dv "$APP" 2>&1 | head -4
 
       - name: Package
         run: |
           set -euo pipefail
-          ( cd work       && zip -qry ../ssts-6.0-injected.ipa Payload )
-          ( cd work_clone && zip -qry ../ssts-6.0-injected-clone.ipa Payload )
+          ( cd work && zip -qry ../ssts-6.0-injected.ipa Payload )
           ls -lh *.ipa
 
       - uses: actions/upload-artifact@v4
@@ -86,7 +74,6 @@ jobs:
           name: ssts-injected
           path: |
             ssts-6.0-injected.ipa
-            ssts-6.0-injected-clone.ipa
             libsstsdoc.dylib
           if-no-files-found: error
 
@@ -99,6 +86,6 @@ jobs:
           git config user.email "ssts-bot@users.noreply.github.com"
           git checkout --orphan artifacts-tmp
           git rm -rf --cached . >/dev/null
-          git add -f ssts-6.0-injected.ipa ssts-6.0-injected-clone.ipa libsstsdoc.dylib
+          git add -f ssts-6.0-injected.ipa libsstsdoc.dylib
           git commit -q -m "artifacts ${GITHUB_RUN_NUMBER}"
           git push -f origin artifacts-tmp:artifacts
