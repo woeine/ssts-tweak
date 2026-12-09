@@ -1195,6 +1195,9 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) BOOL scrubbing;
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
+@property (nonatomic, strong) CADisplayLink *link;
+@property (nonatomic, strong) NSMutableArray *mids;   // 每行中线的 content-y
+@property (nonatomic, assign) CGFloat contentH;
 @property (nonatomic, strong) NSTimer *tick;
 @end
 
@@ -1210,9 +1213,12 @@ static NSString *SDTimeStr(double t) {
 - (NSInteger)sdIndexNow;
 - (CGFloat)sdHeightForRow:(NSInteger)row;
 - (void)sdDropHeights;
+- (void)sdBuildMids;
+- (double)sdPosNow;
+- (CGFloat)sdOffsetForPos:(double)pos;
+- (void)sdFrame:(CADisplayLink *)link;
 - (double)sdDuration;
 - (void)sdApplyIndex:(NSInteger)idx animated:(BOOL)animated;
-- (void)sdCenterRow:(NSInteger)row animated:(BOOL)animated;
 - (void)sdTick;
 - (void)sdSlide;
 - (void)sdSlideEnd;
@@ -1323,12 +1329,19 @@ static NSString *SDTimeStr(double t) {
         [weakSelf sdTick];
     }];
     [[NSRunLoop mainRunLoop] addTimer:self.tick forMode:NSRunLoopCommonModes];
+
+    /* 逐帧跟随：把「当前播放时间」换算成小数的行号，再换算成偏移量，屏幕上就是
+       匀速的线性滚动。之前靠 0.25s 定时器 + scrollToRow，一跳一行，看起来在抖。 */
+    self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(sdFrame:)];
+    [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self.tick invalidate];
     self.tick = nil;
+    [self.link invalidate];
+    self.link = nil;
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
@@ -1377,6 +1390,8 @@ static NSString *SDTimeStr(double t) {
 - (void)sdClose {
     [self.tick invalidate];
     self.tick = nil;
+    [self.link invalidate];
+    self.link = nil;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
@@ -1403,6 +1418,9 @@ static NSString *SDTimeStr(double t) {
     self.cur = -1;
     [self sdDropHeights];
     [_table reloadData];
+    /* 让 contentSize 立刻跟着新行高刷新，否则紧跟其后的逐帧定位会被旧的
+       contentSize 夹住，表现为开页瞬间位置偏一下 */
+    [_table layoutIfNeeded];
     self.epLab.text = (gScriptEp.length ? gScriptEp : @"文稿");
 }
 
@@ -1426,36 +1444,97 @@ static NSString *SDTimeStr(double t) {
     return gDur;
 }
 
-/* 只在当前句真的离开「居中带」时才滚动：每 0.25s 都发一次 animated 滚动会让动画
-   排队叠加（屏幕上一顿一顿、还留残影）。带内不动，出带才补一次。 */
-- (void)sdCenterRow:(NSInteger)row animated:(BOOL)animated {
-    NSIndexPath *ip = [NSIndexPath indexPathForRow:row inSection:0];
-    CGRect r = [_table rectForRowAtIndexPath:ip];
-    if (CGRectIsEmpty(r)) {
-        [_table scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionMiddle animated:animated];
-        return;
+/* 每行中线（content 坐标）预扫一遍：60fps 里绝不调用 rectForRowAtIndexPath，
+   那个接口会触发表格内部几何重算，逐帧调用就是抖动的来源之一。 */
+- (void)sdBuildMids {
+    NSInteger n = (NSInteger)self.lines.count;
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:(NSUInteger)MAX(0, n)];
+    CGFloat y = 0.0;
+    for (NSInteger i = 0; i < n; i++) {
+        CGFloat h = [self sdHeightForRow:i];
+        [a addObject:@(y + h / 2.0)];
+        y += h;
     }
-    CGFloat y = r.origin.y - _table.contentOffset.y;
-    CGFloat mid = (_table.bounds.size.height - r.size.height) / 2.0;
-    CGFloat band = MAX(40.0, r.size.height);
-    if (y >= mid - band && y <= mid + band) return;
-    [_table scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionMiddle animated:animated];
+    self.mids = a;
+    self.contentH = y;
+}
+
+/* 当前播放时间 → 小数行号：正在读第 i 句时，随着时间在 t_i..t_{i+1} 之间推进，
+   返回值从 i 匀速走到 i+1，屏幕上的滚动就是等速的，不会一跳一行。 */
+- (double)sdPosNow {
+    NSInteger n = (NSInteger)self.lines.count;
+    if (n == 0) return -1.0;
+    double t = SDCurrentTime() + gLead;
+    AVPlayer *pl = gPlayer;
+    if (!pl || !pl.currentItem) pl = SDFindPlayer();
+    if (pl && pl.currentItem) {
+        double pt = CMTimeGetSeconds(pl.currentTime);
+        if (isfinite(pt) && pt >= 0) t = pt + gLead;
+    }
+    NSInteger idx = SDIndexAt(t);
+    if (idx < 0) return -1.0;
+    double t0 = SDNum(self.lines[(NSUInteger)idx][@"t"]) / 1000.0;
+    double t1 = (idx + 1 < n) ? SDNum(self.lines[(NSUInteger)(idx + 1)][@"t"]) / 1000.0 : t0;
+    double f = 0.0;
+    /* 两句间隔太短（<0.6s）时不做插值，免得瞬移 */
+    if (t1 > t0 + 0.6) f = (t - t0) / (t1 - t0);
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    return (double)idx + f;
+}
+
+/* 小数行号 → 让「那一行」停在表格正中的 contentOffset.y */
+- (CGFloat)sdOffsetForPos:(double)pos {
+    NSInteger n = (NSInteger)self.mids.count;
+    if (n == 0) return _table.contentOffset.y;
+    if (pos < 0.0) pos = 0.0;
+    NSInteger i = (NSInteger)floor(pos);
+    if (i > n - 1) i = n - 1;
+    if (i < 0) i = 0;
+    double f = pos - i;
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    CGFloat mid = [self.mids[(NSUInteger)i] doubleValue];
+    if (i + 1 < n)
+        mid += (CGFloat)f * ([self.mids[(NSUInteger)(i + 1)] doubleValue] - mid);
+    CGFloat h = _table.bounds.size.height;
+    CGFloat minY = -_table.contentInset.top;
+    CGFloat maxY = self.contentH + _table.contentInset.bottom - h;
+    if (maxY < minY) maxY = minY;
+    return MAX(minY, MIN(maxY, mid - h / 2.0));
+}
+
+- (void)sdFrame:(CADisplayLink *)link {
+    if (!self.follow || self.scrubbing) return;
+    if (self.lines.count == 0) return;
+    if ((NSInteger)self.mids.count != (NSInteger)self.lines.count) {
+        if (_table.bounds.size.width < 80.0) return;
+        [self sdBuildMids];
+    }
+    double pos = [self sdPosNow];
+    if (pos < 0.0) return;
+    /* 高亮也逐帧判：0.25s 定时器最多会晚 250ms 才换色，和已经滚上去的字看着不同步 */
+    NSInteger idx = (NSInteger)floor(pos);
+    if (idx != self.cur) [self sdApplyIndex:idx animated:NO];
+    CGFloat y = [self sdOffsetForPos:pos];
+    if (fabs(_table.contentOffset.y - y) < 0.3) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _table.contentOffset = CGPointMake(_table.contentOffset.x, y);
+    [CATransaction commit];
 }
 
 - (void)sdApplyIndex:(NSInteger)idx animated:(BOOL)animated {
     if (idx < 0 || idx >= (NSInteger)self.lines.count) return;
     NSInteger old = self.cur;
-    if (old == idx) {
-        if (self.follow) [self sdCenterRow:idx animated:NO];
-        return;
-    }
+    if (old == idx) return;
     self.cur = idx;
     NSMutableArray *paths = [NSMutableArray array];
     if (old >= 0 && old < (NSInteger)self.lines.count)
         [paths addObject:[NSIndexPath indexPathForRow:old inSection:0]];
     [paths addObject:[NSIndexPath indexPathForRow:idx inSection:0]];
     [_table reloadRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationNone];
-    if (self.follow) [self sdCenterRow:idx animated:animated];
+    /* 滚动交给 sdFrame 逐帧做，这里不再自己滚（两套滚动源打架就是抖动的根源） */
 }
 
 - (void)sdTick {
@@ -1539,6 +1618,8 @@ static NSString *SDTimeStr(double t) {
 
 - (void)sdDropHeights {
     [self.heights removeAllObjects];
+    [self.mids removeAllObjects];
+    self.contentH = 0.0;
 }
 
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
