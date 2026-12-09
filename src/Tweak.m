@@ -1208,6 +1208,9 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) BOOL scrubbing;
 @property (nonatomic, assign) double scrubUntil;   // scrubbing 的自动过期时刻（CACurrentMediaTime）
 @property (nonatomic, assign) double seekTarget;   // 待确认落地的 seek 目标，<0 表示没有
+@property (nonatomic, assign) double verifyAt;     // 上次几何自检/重建的时刻（冷却用）
+@property (nonatomic, strong) UILabel *dbgLab;     // 临时诊断条（这版用来核对几何）
+@property (nonatomic, assign) NSInteger tickN;
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
 @property (nonatomic, strong) CADisplayLink *link;
@@ -1240,6 +1243,7 @@ static NSString *SDTimeStr(double t) {
 - (void)sdSlide;
 - (void)sdSlideEnd;
 - (void)sdUnlockIfExpired;
+- (void)sdVerifyGeom;
 - (void)sdSeekToTime:(double)t;
 - (void)sdTogglePlay;
 @end
@@ -1336,6 +1340,14 @@ static NSString *SDTimeStr(double t) {
     _playBtn.tintColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.28 alpha:1.0];
     [_playBtn addTarget:self action:@selector(sdTogglePlay) forControlEvents:UIControlEventTouchUpInside];
     [_playBar addSubview:_playBtn];
+
+    /* 临时诊断条：核对「预扫行中线 mids」和「表格真实行位置 rect」是否一致 */
+    _dbgLab = [[UILabel alloc] initWithFrame:CGRectZero];
+    _dbgLab.numberOfLines = 2;
+    _dbgLab.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightRegular];
+    _dbgLab.textColor = [UIColor colorWithRed:0.55 green:0.78 blue:1.0 alpha:0.95];
+    _dbgLab.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
+    [self.view addSubview:_dbgLab];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1352,6 +1364,19 @@ static NSString *SDTimeStr(double t) {
        匀速的线性滚动。之前靠 0.25s 定时器 + scrollToRow，一跳一行，看起来在抖。 */
     self.link = [CADisplayLink displayLinkWithTarget:self selector:@selector(sdFrame:)];
     [self.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+/* viewWillAppear 里表格还没布局（bounds 为 0），这时 reloadData 会让 UITableView 把
+   每行高度按「兜底宽度」量一遍并缓存下来；布局完成后我们自己的 mids 是按真实宽度算的，
+   两者从一开始就不一致，而且误差会随行号累积 —— 表现为从播放页回到文稿页后高亮
+   越来越偏上、偏到看不见。所以真正布局完再清一次缓存、重载。 */
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self sdDropHeights];
+    [_table reloadData];
+    [self sdBuildMids];
+    [self sdJumpNow];
+    self.verifyAt = 0.0;
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1388,6 +1413,8 @@ static NSString *SDTimeStr(double t) {
     _playBtn.frame = CGRectMake((s.width - 52.0) / 2.0, 44.0, 52.0, 44.0);
 
     _table.frame = CGRectMake(0, _barH, s.width, MAX(0.0, s.height - _barH - pbH));
+    _dbgLab.frame = CGRectMake(0, s.height - pbH - 30.0, s.width, 30.0);
+    [self.view bringSubviewToFront:_dbgLab];
     UIEdgeInsets in = _table.contentInset;
     in.top = 6.0;
     in.bottom = 140.0;
@@ -1465,6 +1492,13 @@ static NSString *SDTimeStr(double t) {
 /* 每行中线（content 坐标）预扫一遍：60fps 里绝不调用 rectForRowAtIndexPath，
    那个接口会触发表格内部几何重算，逐帧调用就是抖动的来源之一。 */
 - (void)sdBuildMids {
+    /* 宽度还没就绪就量，会把整页按兜底宽度算错；此时宁可让 mids 空着，
+       等 sdShowPos 下次（宽度正常时）重建。 */
+    if (_table.bounds.size.width < 80.0) {
+        [self.mids removeAllObjects];
+        self.contentH = 0.0;
+        return;
+    }
     NSInteger n = (NSInteger)self.lines.count;
     NSMutableArray *a = [NSMutableArray arrayWithCapacity:(NSUInteger)MAX(0, n)];
     CGFloat y = 0.0;
@@ -1575,6 +1609,7 @@ static NSString *SDTimeStr(double t) {
         [self sdJumpNow];
     }
     [self sdUnlockIfExpired];
+    [self sdVerifyGeom];
     NSInteger idx = [self sdIndexNow];
     /* 拖动进度条期间以滑块为准，别让播放器的旧时间把高亮抢回去 */
     if (!self.scrubbing && idx >= 0 && idx != self.cur) [self sdApplyIndex:idx animated:NO];
@@ -1593,6 +1628,28 @@ static NSString *SDTimeStr(double t) {
         _tLab.text = SDTimeStr(t);
     }
     _dLab.text = (dur > 0) ? SDTimeStr(dur) : @"--:--";
+
+    /* 临时诊断条（这版用来定位几何错位，确认后删掉）：每 1s 打一行
+       t=播放时间 i=高亮行 n=总行 w=表宽 mid=预扫中线 rect=表格真实中线 off=当前偏移 */
+    self.tickN++;
+    if (self.tickN % 4 == 0) {
+        double dbgT = SDCurrentTime();
+        AVPlayer *dp = gPlayer;
+        if (!dp || !dp.currentItem) dp = SDFindPlayer();
+        if (dp && dp.currentItem) {
+            double pt = CMTimeGetSeconds(dp.currentTime);
+            if (isfinite(pt) && pt >= 0) dbgT = pt;
+        }
+        NSInteger ci = (self.cur >= 0 && self.cur < (NSInteger)self.lines.count) ? self.cur : 0;
+        double mv = (self.mids.count > (NSUInteger)ci)
+                        ? [self.mids[(NSUInteger)ci] doubleValue] : -1.0;
+        CGRect dr = [_table rectForRowAtIndexPath:[NSIndexPath indexPathForRow:ci inSection:0]];
+        _dbgLab.text = [NSString stringWithFormat:
+            @"t=%.1f i=%ld n=%ld w=%.0f m=%ld\nmid=%.0f rect=%.0f off=%.0f f=%d s=%d",
+            dbgT, (long)ci, (long)self.lines.count, _table.bounds.size.width,
+            (long)self.mids.count, mv, dr.origin.y + dr.size.height / 2.0,
+            _table.contentOffset.y, (int)self.follow, (int)self.scrubbing];
+    }
     AVPlayer *pl2 = gPlayer;
     BOOL playing = (pl2 && pl2.rate > 0.01f);
     NSString *img = playing ? @"pause.fill" : @"play.fill";
@@ -1629,6 +1686,29 @@ static NSString *SDTimeStr(double t) {
     double t = dur * MAX(0.0, MIN(1.0, (double)_slider.value));
     _tLab.text = SDTimeStr(t);
     [self sdSeekToTime:t];
+}
+
+/* 几何自检：预扫出来的 mids 必须和表格真实行位置一致。只要差超过 1pt（行高缓存/布局
+   时机不一致造成的），就整体重建并重载 —— 这种偏差会按行号累积，最后整屏错位、
+   高亮直接跑到屏幕外。冷却 2s，避免反复重载。 */
+- (void)sdVerifyGeom {
+    NSInteger n = (NSInteger)self.lines.count;
+    if (n == 0) return;
+    if ((NSInteger)self.mids.count != n) return;
+    if (_table.bounds.size.width < 80.0) return;
+    NSInteger i = (self.cur >= 0 && self.cur < n) ? self.cur : 0;
+    CGRect r = [_table rectForRowAtIndexPath:[NSIndexPath indexPathForRow:i inSection:0]];
+    if (CGRectIsEmpty(r)) return;
+    CGFloat want = r.origin.y + r.size.height / 2.0;
+    CGFloat have = [self.mids[(NSUInteger)i] doubleValue];
+    if (fabs(want - have) <= 1.0) return;
+    double now = CACurrentMediaTime();
+    if (now - self.verifyAt < 2.0) return;
+    self.verifyAt = now;
+    [self sdDropHeights];
+    [_table reloadData];
+    [self sdBuildMids];
+    [self sdJumpNow];
 }
 
 /* scrubbing 只应该覆盖「手指按住」和「seek 还没落地」这两段时间。
