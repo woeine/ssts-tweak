@@ -1215,8 +1215,6 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) CGFloat anchorA;     // 当前句行中线（表格真实坐标）
 @property (nonatomic, assign) CGFloat anchorB;     // 下一句行中线
 @property (nonatomic, assign) NSInteger anchorRow; // 锚点对应的行号，-1 表示不可用
-@property (nonatomic, strong) UILabel *dbgLab;     // 临时诊断条（这版用来核对几何）
-@property (nonatomic, assign) NSInteger tickN;
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
 @property (nonatomic, strong) CADisplayLink *link;
@@ -1349,14 +1347,6 @@ static NSString *SDTimeStr(double t) {
     _playBtn.tintColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.28 alpha:1.0];
     [_playBtn addTarget:self action:@selector(sdTogglePlay) forControlEvents:UIControlEventTouchUpInside];
     [_playBar addSubview:_playBtn];
-
-    /* 临时诊断条：核对「预扫行中线 mids」和「表格真实行位置 rect」是否一致 */
-    _dbgLab = [[UILabel alloc] initWithFrame:CGRectZero];
-    _dbgLab.numberOfLines = 2;
-    _dbgLab.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightRegular];
-    _dbgLab.textColor = [UIColor colorWithRed:0.55 green:0.78 blue:1.0 alpha:0.95];
-    _dbgLab.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
-    [self.view addSubview:_dbgLab];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1423,8 +1413,6 @@ static NSString *SDTimeStr(double t) {
     _playBtn.frame = CGRectMake((s.width - 52.0) / 2.0, 44.0, 52.0, 44.0);
 
     _table.frame = CGRectMake(0, _barH, s.width, MAX(0.0, s.height - _barH - pbH));
-    _dbgLab.frame = CGRectMake(0, s.height - pbH - 30.0, s.width, 30.0);
-    [self.view bringSubviewToFront:_dbgLab];
     UIEdgeInsets in = _table.contentInset;
     in.top = 6.0;
     in.bottom = 140.0;
@@ -1689,26 +1677,6 @@ static NSString *SDTimeStr(double t) {
     }
     _dLab.text = (dur > 0) ? SDTimeStr(dur) : @"--:--";
 
-    /* 临时诊断条（这版用来定位几何错位，确认后删掉）：每 1s 打一行
-       t=播放时间 i=高亮行 n=总行 w=表宽 mid=预扫中线 rect=表格真实中线 off=当前偏移 */
-    self.tickN++;
-    if (self.tickN % 4 == 0) {
-        double dbgT = SDCurrentTime();
-        AVPlayer *dp = gPlayer;
-        if (!dp || !dp.currentItem) dp = SDFindPlayer();
-        if (dp && dp.currentItem) {
-            double pt = CMTimeGetSeconds(dp.currentTime);
-            if (isfinite(pt) && pt >= 0) dbgT = pt;
-        }
-        NSInteger ci = (self.cur >= 0 && self.cur < (NSInteger)self.lines.count) ? self.cur : 0;
-        double rectMid = [self sdRowMid:ci fallback:-1.0];
-        _dbgLab.text = [NSString stringWithFormat:
-            @"t=%.1f i=%ld n=%ld w=%.0f ar=%ld\na=%.0f b=%.0f r=%.0f off=%.0f cs=%.0f cH=%.0f f=%d s=%d",
-            dbgT, (long)ci, (long)self.lines.count, _table.bounds.size.width,
-            (long)self.anchorRow, self.anchorA, self.anchorB, rectMid,
-            _table.contentOffset.y, _table.contentSize.height, self.contentH,
-            (int)self.follow, (int)self.scrubbing];
-    }
     AVPlayer *pl2 = gPlayer;
     BOOL playing = (pl2 && pl2.rate > 0.01f);
     NSString *img = playing ? @"pause.fill" : @"play.fill";
@@ -2008,10 +1976,30 @@ static void SDOpenDocPage(void) {
 }
 @end
 
+/* 文稿按钮：图标颜色必须跟着外观反向走（深色下白、浅色下黑），
+   跟 App 自带的书签图标一致。原来写死 0.92 白，浅色外观下几乎看不见。
+   用 labelColor 这个动态色，再在 trait 变化时显式重设一次兜底。 */
+@interface SDDocButton : UIButton
+@end
+
+@implementation SDDocButton
+- (void)sdApplyTint {
+    self.tintColor = UIColor.labelColor;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)prev {
+    [super traitCollectionDidChange:prev];
+    [self sdApplyTint];
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self sdApplyTint];
+}
+@end
+
 static void SDDocBuildButton(void) {
     if (gDocBtn) return;
     if (!gDocTarget) gDocTarget = [[SDDocTarget alloc] init];
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIButton *b = [SDDocButton buttonWithType:UIButtonTypeCustom];
     b.frame = CGRectMake(0, 0, 40.0, 40.0);
     b.backgroundColor = UIColor.clearColor;
     b.alpha = 1.0;
@@ -2019,7 +2007,7 @@ static void SDDocBuildButton(void) {
         [UIImageSymbolConfiguration configurationWithPointSize:19.0 weight:UIImageSymbolWeightRegular];
     [b setImage:[UIImage systemImageNamed:@"doc.text" withConfiguration:bcfg]
         forState:UIControlStateNormal];
-    b.tintColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    b.tintColor = UIColor.labelColor;
     [b addTarget:gDocTarget action:@selector(sdTapDoc:) forControlEvents:UIControlEventTouchUpInside];
     UIPanGestureRecognizer *pan =
         [[UIPanGestureRecognizer alloc] initWithTarget:gDocTarget action:@selector(sdPanDoc:)];
