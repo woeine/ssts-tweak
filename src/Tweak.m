@@ -1097,6 +1097,9 @@ __attribute__((constructor)) static void SDEntry(void) {
  * ====================================================================== */
 
 static UIButton *gDocBtn = nil;
+/* 文稿页要「按 App 自己的播放/暂停按钮」，实现在文件后面，这里先声明 */
+static UIView *SDFindAppPlayControl(UIView *root, UIView *skip, int depth);
+static BOOL SDActivateControl(UIView *v);
 static id gDocTarget = nil;
 static id gReaderVC = nil;
 static BOOL gDocOnScreen = NO;
@@ -1209,6 +1212,9 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) double scrubUntil;   // scrubbing 的自动过期时刻（CACurrentMediaTime）
 @property (nonatomic, assign) double seekTarget;   // 待确认落地的 seek 目标，<0 表示没有
 @property (nonatomic, assign) double verifyAt;     // 上次几何自检/重建的时刻（冷却用）
+@property (nonatomic, assign) CGFloat anchorA;     // 当前句行中线（表格真实坐标）
+@property (nonatomic, assign) CGFloat anchorB;     // 下一句行中线
+@property (nonatomic, assign) NSInteger anchorRow; // 锚点对应的行号，-1 表示不可用
 @property (nonatomic, strong) UILabel *dbgLab;     // 临时诊断条（这版用来核对几何）
 @property (nonatomic, assign) NSInteger tickN;
 @property (nonatomic, assign) CGFloat barH;
@@ -1244,8 +1250,11 @@ static NSString *SDTimeStr(double t) {
 - (void)sdSlideEnd;
 - (void)sdUnlockIfExpired;
 - (void)sdVerifyGeom;
+- (void)sdUpdateAnchor;
+- (CGFloat)sdRowMid:(NSInteger)row fallback:(CGFloat)fb;
 - (void)sdSeekToTime:(double)t;
 - (void)sdTogglePlay;
+- (void)sdSyncPlayIcon;
 @end
 
 @implementation SDReaderViewController
@@ -1375,6 +1384,7 @@ static NSString *SDTimeStr(double t) {
     [self sdDropHeights];
     [_table reloadData];
     [self sdBuildMids];
+    self.anchorRow = -1;
     [self sdJumpNow];
     self.verifyAt = 0.0;
 }
@@ -1424,6 +1434,7 @@ static NSString *SDTimeStr(double t) {
     /* 宽度变了（转屏）行高就得重算，否则按旧宽度换的行会留白或被裁 */
     if (self.lastW > 1.0 && fabs(self.lastW - s.width) > 0.5) {
         [self sdDropHeights];
+        self.anchorRow = -1;
         __weak SDReaderViewController *ws = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             [ws.table reloadData];
@@ -1447,6 +1458,7 @@ static NSString *SDTimeStr(double t) {
     [NSUserDefaults.standardUserDefaults setDouble:(double)gDocFont forKey:@"sdDocFont"];
     [self sdDropHeights];
     [_table reloadData];
+    self.anchorRow = -1;
     [self sdJumpNow];
 }
 
@@ -1461,6 +1473,7 @@ static NSString *SDTimeStr(double t) {
     self.lines = gLines ?: @[];
     self.cid = gScriptCid;
     self.cur = -1;
+    self.anchorRow = -1;
     [self sdDropHeights];
     [_table reloadData];
     /* 让 contentSize 立刻跟着新行高刷新，否则紧跟其后的逐帧定位会被旧的
@@ -1542,8 +1555,42 @@ static NSString *SDTimeStr(double t) {
 }
 
 /* 小数行号 → 让「那一行」停在表格正中的 contentOffset.y */
+/* 锚点：当前句和下一句在表格里的**真实**中线。以前是拿我们自己累加的行高算出来的
+   （mids），和 UITableView 实际排出来的位置差了 0.6pt/行 —— 一百多行之后就是 76pt，
+   高亮直接偏上两三行、再往后整屏跑掉。改成直接问表格要坐标，差异归零。
+   只在换句时问一次（两次 rectForRow），逐帧仍然只做插值，不会拖慢滚动。 */
+- (CGFloat)sdRowMid:(NSInteger)row fallback:(CGFloat)fb {
+    if (row < 0 || row >= (NSInteger)self.lines.count) return fb;
+    CGRect r = [_table rectForRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:0]];
+    if (CGRectIsEmpty(r) || r.size.height < 1.0) return fb;
+    return r.origin.y + r.size.height / 2.0;
+}
+
+- (void)sdUpdateAnchor {
+    NSInteger n = (NSInteger)self.lines.count;
+    NSInteger i = self.cur;
+    if (n == 0 || i < 0 || i >= n) {
+        self.anchorRow = -1;
+        return;
+    }
+    NSIndexPath *ip = [NSIndexPath indexPathForRow:i inSection:0];
+    CGRect r = [_table rectForRowAtIndexPath:ip];
+    if (CGRectIsEmpty(r) || r.size.height < 1.0) {
+        /* 该行还没被表格排版（大跨度跳转时）：先让表格自己滚过去，逼它把行排出来 */
+        [_table scrollToRowAtIndexPath:ip atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+        r = [_table rectForRowAtIndexPath:ip];
+        if (CGRectIsEmpty(r) || r.size.height < 1.0) {
+            self.anchorRow = -1;
+            return;
+        }
+    }
+    self.anchorA = r.origin.y + r.size.height / 2.0;
+    self.anchorB = [self sdRowMid:i + 1 fallback:self.anchorA + r.size.height];
+    self.anchorRow = i;
+}
+
 - (CGFloat)sdOffsetForPos:(double)pos {
-    NSInteger n = (NSInteger)self.mids.count;
+    NSInteger n = (NSInteger)self.lines.count;
     if (n == 0) return _table.contentOffset.y;
     if (pos < 0.0) pos = 0.0;
     NSInteger i = (NSInteger)floor(pos);
@@ -1552,14 +1599,26 @@ static NSString *SDTimeStr(double t) {
     double f = pos - i;
     if (f < 0.0) f = 0.0;
     if (f > 1.0) f = 1.0;
-    CGFloat mid = [self.mids[(NSUInteger)i] doubleValue];
-    if (i + 1 < n) {
-        double g = SDGlide(f);
-        mid += (CGFloat)g * ([self.mids[(NSUInteger)(i + 1)] doubleValue] - mid);
+
+    CGFloat mid;
+    if (self.anchorRow == i) {
+        CGFloat a = self.anchorA, b = self.anchorB;
+        if (i + 1 < n) mid = a + (CGFloat)SDGlide(f) * (b - a);
+        else mid = a;
+    } else {
+        /* 锚点还没跟上（换句瞬间）：先用自己累加的中线兜一下，下一个 tick 就换成真实值 */
+        NSInteger m = (NSInteger)self.mids.count;
+        if (m == 0) return _table.contentOffset.y;
+        NSInteger k = (i > m - 1) ? m - 1 : i;
+        mid = [self.mids[(NSUInteger)k] doubleValue];
+        if (k + 1 < m) mid += (CGFloat)SDGlide(f) * ([self.mids[(NSUInteger)(k + 1)] doubleValue] - mid);
     }
+
     CGFloat h = _table.bounds.size.height;
     CGFloat minY = -_table.contentInset.top;
-    CGFloat maxY = self.contentH + _table.contentInset.bottom - h;
+    CGFloat ch = _table.contentSize.height;
+    if (ch < 1.0) ch = self.contentH;
+    CGFloat maxY = ch + _table.contentInset.bottom - h;
     if (maxY < minY) maxY = minY;
     return MAX(minY, MIN(maxY, mid - h / 2.0));
 }
@@ -1599,6 +1658,7 @@ static NSString *SDTimeStr(double t) {
         [paths addObject:[NSIndexPath indexPathForRow:old inSection:0]];
     [paths addObject:[NSIndexPath indexPathForRow:idx inSection:0]];
     [_table reloadRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationNone];
+    [self sdUpdateAnchor];
     /* 滚动交给 sdFrame 逐帧做，这里不再自己滚（两套滚动源打架就是抖动的根源） */
 }
 
@@ -1641,14 +1701,13 @@ static NSString *SDTimeStr(double t) {
             if (isfinite(pt) && pt >= 0) dbgT = pt;
         }
         NSInteger ci = (self.cur >= 0 && self.cur < (NSInteger)self.lines.count) ? self.cur : 0;
-        double mv = (self.mids.count > (NSUInteger)ci)
-                        ? [self.mids[(NSUInteger)ci] doubleValue] : -1.0;
-        CGRect dr = [_table rectForRowAtIndexPath:[NSIndexPath indexPathForRow:ci inSection:0]];
+        double rectMid = [self sdRowMid:ci fallback:-1.0];
         _dbgLab.text = [NSString stringWithFormat:
-            @"t=%.1f i=%ld n=%ld w=%.0f m=%ld\nmid=%.0f rect=%.0f off=%.0f f=%d s=%d",
+            @"t=%.1f i=%ld n=%ld w=%.0f ar=%ld\na=%.0f b=%.0f r=%.0f off=%.0f cs=%.0f cH=%.0f f=%d s=%d",
             dbgT, (long)ci, (long)self.lines.count, _table.bounds.size.width,
-            (long)self.mids.count, mv, dr.origin.y + dr.size.height / 2.0,
-            _table.contentOffset.y, (int)self.follow, (int)self.scrubbing];
+            (long)self.anchorRow, self.anchorA, self.anchorB, rectMid,
+            _table.contentOffset.y, _table.contentSize.height, self.contentH,
+            (int)self.follow, (int)self.scrubbing];
     }
     AVPlayer *pl2 = gPlayer;
     BOOL playing = (pl2 && pl2.rate > 0.01f);
@@ -1691,24 +1750,15 @@ static NSString *SDTimeStr(double t) {
 /* 几何自检：预扫出来的 mids 必须和表格真实行位置一致。只要差超过 1pt（行高缓存/布局
    时机不一致造成的），就整体重建并重载 —— 这种偏差会按行号累积，最后整屏错位、
    高亮直接跑到屏幕外。冷却 2s，避免反复重载。 */
+/* 几何自检：锚点必须和表格真实行位置一致。行高/宽度任何一次变动之后锚点都可能过期，
+   这里每 0.25s 比一次，差超过 1pt 就重新取锚点（只重取坐标，不重载表格，成本可忽略）。 */
 - (void)sdVerifyGeom {
     NSInteger n = (NSInteger)self.lines.count;
-    if (n == 0) return;
-    if ((NSInteger)self.mids.count != n) return;
-    if (_table.bounds.size.width < 80.0) return;
-    NSInteger i = (self.cur >= 0 && self.cur < n) ? self.cur : 0;
-    CGRect r = [_table rectForRowAtIndexPath:[NSIndexPath indexPathForRow:i inSection:0]];
-    if (CGRectIsEmpty(r)) return;
-    CGFloat want = r.origin.y + r.size.height / 2.0;
-    CGFloat have = [self.mids[(NSUInteger)i] doubleValue];
-    if (fabs(want - have) <= 1.0) return;
-    double now = CACurrentMediaTime();
-    if (now - self.verifyAt < 2.0) return;
-    self.verifyAt = now;
-    [self sdDropHeights];
-    [_table reloadData];
-    [self sdBuildMids];
-    [self sdJumpNow];
+    if (n == 0 || _table.bounds.size.width < 80.0) return;
+    if (self.cur < 0 || self.cur >= n) return;
+    if (self.anchorRow != self.cur) { [self sdUpdateAnchor]; return; }
+    CGFloat want = [self sdRowMid:self.cur fallback:self.anchorA];
+    if (fabs(want - self.anchorA) > 1.0) [self sdUpdateAnchor];
 }
 
 /* scrubbing 只应该覆盖「手指按住」和「seek 还没落地」这两段时间。
@@ -1776,7 +1826,31 @@ static NSString *SDTimeStr(double t) {
     AVPlayer *pl = gPlayer;
     if (!pl || !pl.currentItem) pl = SDFindPlayer();
     if (!pl) return;
-    if (pl.rate > 0.01f) [pl pause]; else [pl play];
+    BOOL wasPlaying = (pl.rate > 0.01f);
+
+    /* 先按 App 自己的播放/暂停按钮：App 内部状态（图标、下一集判断）才会跟着变。
+       直接 pause() 只停音频，回到播放页按钮还是「播放中」的图标 —— 用户看到的不同步就是这个。
+       按不到（比如被我们的整屏页挡住、找不到控件）再退回直接控播放器。 */
+    UIWindow *w = SDAppWindow();
+    UIView *btn = w ? SDFindAppPlayControl(w, self.view, 0) : nil;
+    if (btn && SDActivateControl(btn)) {
+        __weak SDReaderViewController *ws = self;
+        AVPlayer *target = pl;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            BOOL nowPlaying = (target.rate > 0.01f);
+            if (nowPlaying != wasPlaying) { [ws sdSyncPlayIcon]; return; }
+            /* 按了但状态没动：说明点到的不是那个按钮，退回直接控制，保证能停/能播 */
+            if (wasPlaying) [target pause]; else [target play];
+        });
+        return;
+    }
+    if (wasPlaying) [pl pause]; else [pl play];
+}
+
+/* 按钮图标跟着真实播放状态走（App 那边有时会晚一拍） */
+- (void)sdSyncPlayIcon {
+    [self sdTick];
 }
 
 #pragma mark - table
@@ -1809,6 +1883,7 @@ static NSString *SDTimeStr(double t) {
     [self.heights removeAllObjects];
     [self.mids removeAllObjects];
     self.contentH = 0.0;
+    self.anchorRow = -1;
 }
 
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section {
@@ -1849,12 +1924,52 @@ static NSString *SDTimeStr(double t) {
 @end
 
 /* ---------------- 打开文稿页 ---------------- */
+
+/* 找 App 自己的播放/暂停控件。SwiftUI 的图标按钮一般带无障碍标签，
+   文稿页要「暂停」时优先去按它 —— App 内部状态（图标、下一集判断）才会跟着变；
+   直接调 AVPlayer pause() 只会停音频，App 的按钮不知道，回到播放页就还是「暂停中」的图标。 */
+static UIView *SDFindAppPlayControl(UIView *root, UIView *skip, int depth) {
+    if (!root || root == skip || depth > 24) return nil;
+    NSString *lbl = [root accessibilityLabel] ?: @"";
+    NSString *val = [root accessibilityValue] ?: @"";
+    NSString *idf = [root accessibilityIdentifier] ?: @"";
+    NSString *all = [[NSString stringWithFormat:@"%@|%@|%@", lbl, val, idf] lowercaseString];
+    NSArray *keys = @[ @"播放", @"暂停", @"继续", @"play", @"pause", @"resume" ];
+    for (NSString *k in keys) {
+        if ([all rangeOfString:k].location != NSNotFound) {
+            if (CGRectGetWidth(root.bounds) > 1.0 && CGRectGetHeight(root.bounds) > 1.0) return root;
+            break;
+        }
+    }
+    for (UIView *v in root.subviews) {
+        UIView *r = SDFindAppPlayControl(v, skip, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static BOOL SDActivateControl(UIView *v) {
+    if (!v) return NO;
+    if ([v isKindOfClass:UIControl.class]) {
+        [(UIControl *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return YES;
+    }
+    UIView *cur = v;
+    for (int i = 0; i < 5 && cur; i++) {
+        if ([cur respondsToSelector:@selector(accessibilityActivate)] && [cur accessibilityActivate]) return YES;
+        cur = cur.superview;
+    }
+    return NO;
+}
+
 static void SDOpenDocPage(void) {
     if (gReaderVC) return;
     UIViewController *top = SDTopViewController();
     if (!top) return;
     SDReaderViewController *r = [[SDReaderViewController alloc] initWithNibName:nil bundle:nil];
-    r.modalPresentationStyle = UIModalPresentationFullScreen;
+    /* OverFullScreen：App 自己的界面留在视图层级里（视觉上一样是整屏覆盖），
+       这样文稿页才能去按 App 的播放/暂停按钮，让两边状态同步。 */
+    r.modalPresentationStyle = UIModalPresentationOverFullScreen;
     r.modalTransitionStyle = UIModalTransitionStyleCoverVertical;
     gReaderVC = r;
     if (gDocBtn) gDocBtn.hidden = YES;
