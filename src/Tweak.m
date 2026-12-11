@@ -1217,6 +1217,8 @@ static NSString *SDTimeStr(double t) {
 @property (nonatomic, assign) NSInteger anchorRow; // 锚点对应的行号，-1 表示不可用
 @property (nonatomic, strong) UILabel *dbgLab;     // 诊断条：点一下隐藏，点原位再叫回来
 @property (nonatomic, assign) BOOL hudOn;          // 诊断条是否显示（记住上次选择）
+@property (nonatomic, assign) BOOL idleSaved;      // 是否已记下 App 原来的熄屏设定
+@property (nonatomic, assign) BOOL idlePrev;       // 记下的原值（离开文稿页时还回去）
 @property (nonatomic, assign) NSInteger tickN;
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
@@ -1368,6 +1370,14 @@ static NSString *SDTimeStr(double t) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    /* 看稿时别自动熄屏：先记下 App 原来的设定，离开文稿页时原样还回去。
+       idleTimerDisabled 是本 App 自己的标记（不是系统设置），不需要任何权限，
+       也不改「设置-显示-自动锁定」；App 自己要是本来就常亮（prev=YES），还原后照样常亮。 */
+    if (!self.idleSaved) {
+        self.idleSaved = YES;
+        self.idlePrev = UIApplication.sharedApplication.idleTimerDisabled;
+    }
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     [self sdReloadScript];
     [self sdJumpNow];
     __weak SDReaderViewController *weakSelf = self;
@@ -1388,6 +1398,8 @@ static NSString *SDTimeStr(double t) {
    越来越偏上、偏到看不见。所以真正布局完再清一次缓存、重载。 */
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    /* 再压一次：宿主切集/切页时偶尔会把它自己的 idle 状态写回来，这里补上 */
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     [self sdDropHeights];
     [_table reloadData];
     [self sdBuildMids];
@@ -1398,6 +1410,11 @@ static NSString *SDTimeStr(double t) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    /* 文稿页收起 → 自动熄屏恢复原设定（关闭/下滑关闭/被宿主收回都走这里） */
+    if (self.idleSaved) {
+        self.idleSaved = NO;
+        UIApplication.sharedApplication.idleTimerDisabled = self.idlePrev;
+    }
     [self.tick invalidate];
     self.tick = nil;
     [self.link invalidate];
