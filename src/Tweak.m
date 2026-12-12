@@ -73,6 +73,15 @@ static __weak AVPlayer *gPlayer = nil;
 static __weak AVPlayerItem *gPlayerItem = nil;
 static __weak AVAudioPlayer *gAPlayer = nil;
 
+/* 「进度在走却没声」自愈用的状态（换集时清零，见 SDRender 的 trackChanged 分支） */
+static double gAudChkAt = 0;      /* 上次检查时刻 */
+static double gAudRateAt = 0;     /* rate>0 的起始时刻 */
+static double gAudFixAt = 0;      /* 上次自愈时刻（冷却） */
+static int    gAudFixes = 0;      /* 本集已自愈次数 */
+static double gAudCT = -1;        /* 上次见到的播放器时间 */
+static double gAudCTAt = 0;       /* 该时间上次推进的时刻 */
+static NSString *gAudWhy = nil;   /* 最近一次自愈原因（诊断/dump 用） */
+
 @interface AVPlayer (SDHook)
 @end
 
@@ -585,6 +594,10 @@ static void SDRender(void) {
         gWaitCid = gScriptCid;      /* 记住换曲前那份稿的身份，cid 一变就说明新稿到了 */
         gAltPath = nil;             /* 换曲后按新标题重新挑稿 */
         gAltKey = nil;
+        gAudFixes = 0;              /* 换集后允许新的自愈次数 */
+        gAudWhy = nil;
+        gAudCT = -1;
+        gAudRateAt = 0;
     }
 
     /* 一个播放器都没有：App 重启后没点播，沙盒里的旧稿不该继续走字幕。给 3 秒宽限，
@@ -957,6 +970,61 @@ static void SDTrimCache(void) {
     }
 }
 
+/* ---------------- 播放「进度在走却没声」自愈 ---------------- */
+/* 宿主自己的毛病（原版也一样）：一集放完自动进下一集、或手动点下一集时，
+   新起的播放器在跑（rate>0、进度照走），但 AVAudioSession 没被重新激活，
+   于是没有任何输出；用户手动「暂停再播放」就会重走一次激活，声音回来。
+   这里把那个动作自动化：确认「在播 + 无 session 或播放器时间停住」才动手，
+   冷却 12 秒、每集最多 5 次，绝不会把正常播放打断。 */
+static void SDAudioWatch(void) {
+    double now = CACurrentMediaTime();
+    if (now - gAudChkAt < 1.0) return;
+    gAudChkAt = now;
+
+    /* 两种播放器都看：宿主有些源走 AVPlayer、有些走 AVAudioPlayer，
+       只在「确实在播」时才谈有没有声音。 */
+    AVPlayer *p = (gPlayer && gPlayer.currentItem) ? gPlayer : nil;
+    AVAudioPlayer *ap = p ? nil : gAPlayer;
+    BOOL playing = p ? (p.rate > 0.05f) : (ap ? ap.isPlaying : NO);
+    double t = p ? CMTimeGetSeconds(p.currentTime) : (ap ? ap.currentTime : -1);
+    if (!playing || !isfinite(t) || t < 0) { gAudRateAt = 0; gAudCT = -1; return; }
+    if (gAudRateAt <= 0) { gAudRateAt = now; return; }
+    if (now - gAudRateAt < 0.8) return;    /* 起播 0.8 秒内不判，免得开局就误动 */
+
+    AVAudioSession *se = AVAudioSession.sharedInstance;
+    BOOL act = se.isActive;
+
+    BOOL frozen = NO;
+    if (gAudCT >= 0 && fabs(t - gAudCT) < 0.08) {
+        if (now - gAudCTAt > 4.0) frozen = YES;
+    } else {
+        gAudCT = t;
+        gAudCTAt = now;
+    }
+
+    if (act && !frozen) return;            /* 一切正常，什么都不做 */
+
+    if (now - gAudFixAt < 12.0 || gAudFixes >= 5) return;
+    gAudFixAt = now;
+    gAudFixes++;
+    gAudWhy = [NSString stringWithFormat:@"%@%@/%@",
+               act ? @"" : @"nosess", frozen ? @"frozen" : @"ok",
+               se.currentRoute.outputs.firstObject.portType ?: @"-"];
+
+    /* 先补激活，再走一次「暂停 → 播放」—— 就是用户手点的那两下 */
+    if (!act) { NSError *e = nil; [se setActive:YES error:&e]; }
+    if (p) {
+        [p pause];
+        AVPlayer *pp = p;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [pp play]; });
+    } else if (ap) {
+        [ap pause];
+        [ap play];
+    }
+    gAudCT = -1;
+}
+
 static void SDTick(void) {
     /* 每 1 秒重扫一次：换集后插件会写新的 script_<itemId>.json。
      * 路径变了、mtime 变了、或宿主刚换了曲目（gForceScan）才重新解析。 */
@@ -997,6 +1065,7 @@ static void SDTick(void) {
     }
     if (!gGestureDone) SDInstallGesture();
     SDRender();
+    SDAudioWatch();
 }
 
 static void SDSetup(void) {
@@ -1809,11 +1878,12 @@ static UIColor *SDInk(CGFloat alpha) {
             NSInteger ci = (self.cur >= 0 && self.cur < (NSInteger)self.lines.count) ? self.cur : 0;
             double rectMid = [self sdRowMid:ci fallback:-1.0];
             _dbgLab.text = [NSString stringWithFormat:
-                @"t=%.1f i=%ld n=%ld w=%.0f ar=%ld\na=%.0f b=%.0f r=%.0f off=%.0f cs=%.0f cH=%.0f f=%d s=%d",
+                @"t=%.1f i=%ld n=%ld w=%.0f ar=%ld\na=%.0f b=%.0f r=%.0f off=%.0f cs=%.0f cH=%.0f f=%d s=%d\nau=%d %@",
                 dbgT, (long)ci, (long)self.lines.count, _table.bounds.size.width,
                 (long)self.anchorRow, self.anchorA, self.anchorB, rectMid,
                 _table.contentOffset.y, _table.contentSize.height, self.contentH,
-                (int)self.follow, (int)self.scrubbing];
+                (int)self.follow, (int)self.scrubbing,
+                gAudFixes, gAudWhy ?: @"-"];
         }
     }
 
@@ -2957,6 +3027,7 @@ static void SDShowDump(void) {
     [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d pillLight=%d font=%.1f\n",
                    (unsigned long)gLines.count, gScriptCid ?: @"", gScriptEp ?: @"",
                    (int)gDocOnLight, (int)gPillOnLight, gDocFont];
+    [s appendFormat:@"aud fixes=%d why=%@\n", gAudFixes, gAudWhy ?: @"-"];
     CGRect srect = CGRectZero;
     CGFloat rowTop = -1.0;
     UIView *rv = w.rootViewController.view;
