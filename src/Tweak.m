@@ -1229,6 +1229,7 @@ static UIColor *SDInk(CGFloat alpha) {
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
 @property (nonatomic, assign) CGFloat lastH;
+@property (nonatomic, assign) double lastJump;   // 上次「重新钉回中线」的时刻（节流用）
 @property (nonatomic, strong) CADisplayLink *link;
 @property (nonatomic, strong) NSMutableArray *mids;   // 每行中线的 content-y
 @property (nonatomic, assign) CGFloat contentH;
@@ -1478,14 +1479,20 @@ static UIColor *SDInk(CGFloat alpha) {
         self.lastW = s.width;
 
         /* 高度变了（首次铺开 / 窗口尺寸变化）中线就变了，得把当前句重新钉回中间；
-           否则会一直停在旧的中线位置，看起来永远是偏上的。 */
-        if (fabs(self.lastH - s.height) > 1.0) {
+           否则会一直停在旧的中线位置，看起来永远是偏上的。
+           阈值 2pt + 0.4 秒节流：亚像素级别的尺寸变化不能每次都重定位，
+           否则表格会被反复拽回中线，看着就是在抖。 */
+        if (fabs(self.lastH - s.height) > 2.0) {
             self.lastH = s.height;
             self.anchorRow = -1;
-            __weak SDReaderViewController *ws = self;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [ws sdJumpNow];
-            });
+            double t = CACurrentMediaTime();
+            if (t - self.lastJump > 0.4) {
+                self.lastJump = t;
+                __weak SDReaderViewController *ws = self;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [ws sdJumpNow];
+                });
+            }
         }
         return;
     }
@@ -2623,7 +2630,9 @@ static void SDDocBuildBox(void) {
 
 static void SDDocLayout(void) {
     if (!gDocBox) return;
-    CGRect bs = gDocBox.bounds;
+    /* 取整：subpixel 差异会让表格每秒重建一次 contentInset，表现出来就是整块字上下抖 */
+    CGRect raw = gDocBox.bounds;
+    CGRect bs = CGRectMake(0.0, 0.0, round(raw.size.width), round(raw.size.height));
     if (CGRectEqualToRect(bs, gDocLastFrame)) return;
     gDocLastFrame = bs;
     gDocBackdrop.frame = bs;
@@ -2708,7 +2717,18 @@ static void SDTabTick(void) {
        但文稿的滚动完全不受影响 —— 那是 CADisplayLink 在跑。 */
     if (now - gGeomAt > 1.0) {
         gGeomAt = now;
-        gGeom = SDComputeGeom();
+        SDGeom ng = SDComputeGeom();
+        /* 迟滞：窗口尺寸、页面滚动会让探测结果每轮差零点几个点，
+           直接套用就会让文稿面板和表格每秒抖一下（「不断跳动」的主因）。
+           小于 1.5pt 的差异一律沿用上一轮的值。 */
+        if (ng.ok && gGeom.ok && ng.host == gGeom.host &&
+            fabs(ng.panel.origin.y - gGeom.panel.origin.y) < 1.5 &&
+            fabs(ng.panel.size.height - gGeom.panel.size.height) < 1.5 &&
+            fabs(ng.pill.origin.x - gGeom.pill.origin.x) < 1.5) {
+            ng.panel = gGeom.panel;
+            ng.pill = gGeom.pill;
+        }
+        gGeom = ng;
     }
     if (!gGeom.ok || !gGeom.host) {
         if (gTabPill && !gTabPill.hidden) gTabPill.hidden = YES;
