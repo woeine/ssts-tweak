@@ -2757,30 +2757,25 @@ static void SDDocBuildBox(void) {
     gDocLastFrame = CGRectZero;
 }
 
-/* 把三块取样色拼成一条纵向渐变。纯色块的问题是：文稿区是一种灰、进度条那片是
-   另一种灰（常常是纯黑），两者一碰就是一道硬缝，看起来像贴上去的一张纸。
-   渐变起于顶栏色（面板顶正好压在顶栏底沿）、中间铺面板色，最后 25% 收到控件区色 ——
-   收到头时颜色和下面的 App 底色完全一样，缝就没了。 */
+/* 把取样色拼成一条纵向渐变。之前的问题出在「形状」不在「颜色」：
+   面板先是一整块平色，到 60% 处才开始变暗 —— 斜率从 0 突然转负，眼睛就把
+   那里看成「影子开始的地方」，还是一条线。现在改成整段一条曲线，
+   两头斜率为 0：上面接平色的顶栏、下面接平色的控件区，颜色和走向一起接上。 */
 static void SDDocTint(void) {
     if (!gDocGrad) return;
     UIColor *panel = gPanelFill ?: [UIColor colorWithWhite:(gDocOnLight ? 0.97 : 0.07) alpha:1.0];
-    /* 原先那层「洗色」的等效结果：浅底提亮、暗底压暗，保证字始终挑得出来 */
-    UIColor *base = gDocOnLight ? SDMixColor(panel, UIColor.whiteColor, 0.42)
-                                : SDMixColor(panel, UIColor.blackColor, 0.30);
-    UIColor *bar  = gPillFill ?: base;
-    UIColor *ctrl = gCtrlFill ?: base;
-    /* 底部再往控件区那边多收一点，避免缩略图取样带进了滑块/按钮的亮像素 */
-    ctrl = gDocOnLight ? SDMixColor(ctrl, UIColor.whiteColor, 0.10)
-                       : SDMixColor(ctrl, UIColor.blackColor, 0.12);
-    UIColor *mid1 = SDMixColor(base, ctrl, 0.34);
-    UIColor *mid2 = SDMixColor(base, ctrl, 0.72);
-    gDocGrad.colors = @[ (id)bar.CGColor,
-                         (id)base.CGColor,
-                         (id)base.CGColor,
-                         (id)mid1.CGColor,
-                         (id)mid2.CGColor,
-                         (id)ctrl.CGColor ];
-    gDocGrad.locations = @[ @0.0, @0.055, @0.60, @0.78, @0.91, @1.0 ];
+    UIColor *bar  = gPillFill ?: panel;
+    UIColor *ctrl = gCtrlFill ?: panel;
+    NSMutableArray *cols = [NSMutableArray arrayWithCapacity:9];
+    NSMutableArray *locs = [NSMutableArray arrayWithCapacity:9];
+    for (int i = 0; i <= 8; i++) {
+        CGFloat t = (CGFloat)i / 8.0;
+        CGFloat e = t * t * (3.0 - 2.0 * t);      /* smoothstep：两端斜率为 0 */
+        [cols addObject:(id)SDMixColor(bar, ctrl, e).CGColor];
+        [locs addObject:@(t)];
+    }
+    gDocGrad.colors = cols;
+    gDocGrad.locations = locs;
 }
 
 static void SDDocLayout(void) {
