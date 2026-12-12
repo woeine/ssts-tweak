@@ -2192,26 +2192,67 @@ static CGFloat SDLuma(UIColor *c) {
 
 /* SwiftUI 的界面没有可用的 UIView 结构，唯一稳定的抓手是无障碍标签。
    播放页上「加入书架」「第 42 / 226 集 · 目录」这些串是它独有的，拿它们的
-   坐标就能反推出文稿区该占哪一块。预算 3000 个节点，超了就算了（宁可不动）。 */
+   坐标就能反推出文稿区该占哪一块。
+
+   注意：这些文本**不在 subviews 里**。SwiftUI 把文本/按钮摊在容器的
+   accessibilityElements（UIAccessibilityElement）上，只翻视图树会一个都看不到
+   —— 上一版就是这样拿到 host=(null) 的。所以两条通道一起走：
+   视图树（带 label 的 UIView）+ 无障碍容器（真正的文本元素）。
+   坐标统一换到 window 坐标（屏幕点），由调用方再转成 host 坐标。 */
+static void SDGatherNode(id node, NSMutableArray *out, NSInteger *budget) {
+    if (!node || *budget <= 0) return;
+    *budget -= 1;
+
+    if ([node isKindOfClass:[UIAccessibilityElement class]]) {
+        UIAccessibilityElement *el = (UIAccessibilityElement *)node;
+        NSString *lab = el.accessibilityLabel;
+        if (lab.length == 0) lab = el.accessibilityIdentifier;
+        CGRect f = el.accessibilityFrame;   /* 屏幕坐标 */
+        if (lab.length > 0 && f.size.width >= 6.0 && f.size.height >= 6.0) {
+            [out addObject:@{ @"l" : lab,
+                              @"r" : [NSValue valueWithCGRect:f],
+                              @"c" : NSStringFromClass(el.class),
+                              @"a" : @YES }];
+        }
+        NSInteger n = 0;
+        if ([el respondsToSelector:@selector(accessibilityElementCount)])
+            n = el.accessibilityElementCount;
+        if (n > 0 && n < 4096) {
+            for (NSInteger i = 0; i < n; i++)
+                SDGatherNode([el accessibilityElementAtIndex:i], out, budget);
+        }
+        return;
+    }
+
+    if (![node isKindOfClass:[UIView class]]) return;
+    UIView *v = (UIView *)node;
+    if (v.hidden || v.alpha < 0.02) return;
+
+    NSString *lab = v.accessibilityLabel;
+    if (lab.length == 0) lab = v.accessibilityIdentifier;
+    if (lab.length > 0 && v.bounds.size.width >= 6.0 && v.bounds.size.height >= 6.0) {
+        [out addObject:@{ @"v" : v, @"l" : lab,
+                          @"r" : [NSValue valueWithCGRect:[v convertRect:v.bounds toView:nil]],
+                          @"c" : NSStringFromClass(v.class) }];
+    }
+
+    NSInteger n = 0;
+    if ([v respondsToSelector:@selector(accessibilityElementCount)])
+        n = v.accessibilityElementCount;
+    if (n > 0 && n < 4096) {
+        for (NSInteger i = 0; i < n; i++)
+            SDGatherNode([v accessibilityElementAtIndex:i], out, budget);
+    }
+    NSArray *subs = v.subviews;
+    for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--)
+        SDGatherNode(subs[(NSUInteger)i], out, budget);
+}
+
 static NSArray *SDGather(UIView *root) {
     NSMutableArray *out = [NSMutableArray array];
     if (!root) return out;
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
-    NSInteger budget = 3000;
-    while (stack.count > 0 && budget-- > 0) {
-        UIView *v = stack.lastObject;
-        [stack removeLastObject];
-        if (!v || v.hidden || v.alpha < 0.02) continue;
-        NSString *lab = v.accessibilityLabel;
-        if (lab.length == 0) lab = v.accessibilityIdentifier;
-        CGSize s = v.bounds.size;
-        if (lab.length > 0 && s.width >= 6.0 && s.height >= 6.0) {
-            [out addObject:@{ @"v" : v, @"l" : lab }];
-        }
-        NSArray *subs = v.subviews;
-        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--)
-            [stack addObject:subs[(NSUInteger)i]];
-    }
+    NSInteger budget = 8000;
+    SDGatherNode(root, &out, &budget);
     return out;
 }
 
@@ -2243,7 +2284,10 @@ static SDGeom SDComputeGeom(void) {
         BOOL hit = NO;
         for (NSDictionary *d in tmp) {
             NSString *l = d[@"l"];
+            /* 播放页的独有串。SwiftUI 拼出来的标签可能带空格/斜杠，
+               所以只认关键词，不认整句。 */
             if (SDHas(l, @"加入书架") || SDHas(l, @"跳过片头") ||
+                SDHas(l, @"书架") || SDHas(l, @"倍速") || SDHas(l, @"定时") ||
                 (SDHas(l, @"集") && SDHas(l, @"目录"))) {
                 hit = YES;
                 break;
@@ -2271,7 +2315,9 @@ static SDGeom SDComputeGeom(void) {
     for (NSDictionary *d in items) {
         UIView *v = d[@"v"];
         NSString *l = d[@"l"];
-        CGRect r = [v convertRect:v.bounds toView:host];
+        /* items 里的坐标是 window 坐标（视图通道 convert toView:nil、
+           无障碍通道是屏幕坐标），统一折回 host 坐标再比。 */
+        CGRect r = [host convertRect:[d[@"r"] CGRectValue] fromView:host.window];
         if (CGRectIsEmpty(r) || r.size.width < 4.0) continue;
 
         if (SDHas(l, @"加入书架")) {
@@ -2553,7 +2599,7 @@ static void SDTabTick(void) {
     double now = CACurrentMediaTime();
     /* 视图树 + 无障碍标签的遍历不便宜，0.6 秒一次足够（换页/换集的滞后最多半秒），
        但文稿的滚动完全不受影响 —— 那是 CADisplayLink 在跑。 */
-    if (now - gGeomAt > 0.6) {
+    if (now - gGeomAt > 1.0) {
         gGeomAt = now;
         gGeom = SDComputeGeom();
     }
@@ -2682,35 +2728,110 @@ static void SDTabSetAvail(BOOL on) {
 }
 @end
 
+static NSString *SDShortCls(NSString *c) {
+    if (c.length <= 44) return c;
+    return [NSString stringWithFormat:@"%@…%@", [c substringToIndex:24],
+                                      [c substringFromIndex:c.length - 16]];
+}
+
+/* 视图类名清单：SwiftUI 的布局全是 _TtGC… 之类的巨长类名，但尺寸和坐标
+   是唯一不会骗人的东西。dump 出来能直接看出顶栏、封面、进度条各在哪。 */
+static void SDCollectViews(UIView *v, NSMutableArray *out, NSInteger *budget) {
+    if (!v || *budget <= 0) return;
+    *budget -= 1;
+    if (v.hidden || v.alpha < 0.02) return;
+    CGRect wr = [v convertRect:v.bounds toView:nil];
+    if (wr.size.width >= 60.0 && wr.size.height >= 12.0) {
+        [out addObject:@{ @"c" : SDShortCls(NSStringFromClass(v.class)),
+                          @"r" : [NSValue valueWithCGRect:wr],
+                          @"l" : (v.accessibilityLabel ?: @"") }];
+    }
+    for (UIView *s in v.subviews) SDCollectViews(s, out, budget);
+}
+
 static void SDShowDump(void) {
     UIViewController *top = SDTopViewController();
     if (!top) return;
     NSMutableString *s = [NSMutableString string];
     UIWindow *w = SDAppWindow();
     SDGeom g = SDComputeGeom();
+
+    UIDevice *dev = UIDevice.currentDevice;
+    [s appendFormat:@"dev=%@ ios=%@ idiom=%ld native=%.0fx%.0f scale=%.2f\n",
+                   dev.model, dev.systemVersion, (long)dev.userInterfaceIdiom,
+                   UIScreen.mainScreen.nativeBounds.size.width,
+                   UIScreen.mainScreen.nativeBounds.size.height,
+                   UIScreen.mainScreen.scale];
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *x in ((UIWindowScene *)sc).windows) {
+            [s appendFormat:@"  win %@ lvl=%.0f %.0fx%.0f hid=%d key=%d\n",
+                           SDShortCls(NSStringFromClass(x.class)), x.windowLevel,
+                           x.bounds.size.width, x.bounds.size.height,
+                           (int)x.hidden, (int)x.isKeyWindow];
+        }
+    }
     [s appendFormat:@"win=%@ %.0fx%.0f safe=%.0f\n", NSStringFromClass(w.class),
                    w.bounds.size.width, w.bounds.size.height, w.safeAreaInsets.top];
     [s appendFormat:@"geom ok=%d host=%@\npanel=%@\npill=%@\n",
-                   (int)g.ok, NSStringFromClass(g.host.class),
+                   (int)g.ok, g.host ? SDShortCls(NSStringFromClass(g.host.class)) : @"(null)",
                    NSStringFromCGRect(g.panel), NSStringFromCGRect(g.pill)];
     [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d\n",
                    (unsigned long)gLines.count, gScriptCid ?: @"", gScriptEp ?: @"",
                    (int)gDocOnLight];
     UIViewController *vc = w.rootViewController;
     while (vc) {
-        [s appendFormat:@"vc: %@\n", NSStringFromClass(vc.class)];
+        [s appendFormat:@"vc: %@\n", SDShortCls(NSStringFromClass(vc.class))];
         vc = vc.presentedViewController;
     }
-    if (g.host) {
-        [s appendString:@"---- a11y ----\n"];
-        for (NSDictionary *d in SDGather(g.host)) {
-            UIView *v = d[@"v"];
-            CGRect r = [v convertRect:v.bounds toView:g.host];
-            [s appendFormat:@"%@ (%.0f,%.0f,%.0f,%.0f) %@\n",
-                          NSStringFromClass(v.class), r.origin.x, r.origin.y,
-                          r.size.width, r.size.height, d[@"l"]];
-        }
+
+    /* 找不到 host 时也要 dump：把根视图的无障碍元素和视图清单都摊开，
+       这样一次截图就能看清 App 到底暴露了哪些标签、都落在哪。 */
+    UIView *root = g.host ?: w.rootViewController.view;
+    NSArray *els = SDGather(root);
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *d in els) {
+        NSString *l = d[@"l"];
+        if (l.length == 0) continue;
+        if (l.length > 36) l = [[l substringToIndex:36] stringByAppendingString:@"…"];
+        [rows addObject:@{ @"s" : [NSString stringWithFormat:@"%@ %@",
+                                    d[@"a"] ? @"[a11y]" : @"[view]", l],
+                           @"r" : d[@"r"] }];
     }
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        CGRect ra = [a[@"r"] CGRectValue], rb = [b[@"r"] CGRectValue];
+        if (fabs(ra.origin.y - rb.origin.y) > 4.0)
+            return ra.origin.y < rb.origin.y ? NSOrderedAscending : NSOrderedDescending;
+        return ra.origin.x < rb.origin.x ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    [s appendFormat:@"---- a11y (%lu, %@) ----\n", (unsigned long)rows.count,
+                   g.host ? @"host" : @"root"];
+    NSInteger shown = 0;
+    for (NSDictionary *d in rows) {
+        if (shown++ >= 160) { [s appendString:@"…(略)\n"]; break; }
+        CGRect r = [d[@"r"] CGRectValue];
+        [s appendFormat:@"(%.0f,%.0f,%.0f,%.0f) %@\n", r.origin.x, r.origin.y,
+                       r.size.width, r.size.height, d[@"s"]];
+    }
+
+    NSMutableArray *vs = [NSMutableArray array];
+    NSInteger vb = 6000;
+    SDCollectViews(root, vs, &vb);
+    [vs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        CGRect ra = [a[@"r"] CGRectValue], rb = [b[@"r"] CGRectValue];
+        if (fabs(ra.origin.y - rb.origin.y) > 4.0)
+            return ra.origin.y < rb.origin.y ? NSOrderedAscending : NSOrderedDescending;
+        return ra.origin.x < rb.origin.x ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    [s appendFormat:@"---- views (%lu) ----\n", (unsigned long)vs.count];
+    shown = 0;
+    for (NSDictionary *d in vs) {
+        if (shown++ >= 140) { [s appendString:@"…(略)\n"]; break; }
+        CGRect r = [d[@"r"] CGRectValue];
+        [s appendFormat:@"(%.0f,%.0f,%.0f,%.0f) %@\n", r.origin.x, r.origin.y,
+                       r.size.width, r.size.height, d[@"c"]];
+    }
+
     SDDumpViewController *d = [[SDDumpViewController alloc] initWithNibName:nil bundle:nil];
     d.text = s;
     d.modalPresentationStyle = UIModalPresentationOverFullScreen;
