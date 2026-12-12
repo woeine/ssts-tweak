@@ -21,7 +21,7 @@ jobs:
 
       - name: Build dylib
         run: |
-          set -euo pipefail
+          set -o pipefail
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
             -miphoneos-version-min=15.0 -isysroot "$SDK" \
@@ -29,7 +29,7 @@ jobs:
             -framework QuartzCore -framework CoreGraphics -framework AVFoundation \
             -framework CoreMedia \
             -install_name @executable_path/Frameworks/libsstsdoc.dylib \
-            -o libsstsdoc.dylib src/Tweak.m
+            -o libsstsdoc.dylib src/Tweak.m 2>&1 | tee build.log
           lipo -info libsstsdoc.dylib
           ls -l libsstsdoc.dylib
 
@@ -89,3 +89,17 @@ jobs:
           git add -f ssts-6.0-injected.ipa libsstsdoc.dylib
           git commit -q -m "artifacts ${GITHUB_RUN_NUMBER}"
           git push -f origin artifacts-tmp:artifacts
+
+      # 编译失败时把 clang 的输出推到 buildlog 分支：本地没有 Xcode，
+      # 只能靠这条路把报错拿回来（Actions 日志要登录态，分支不需要）
+      - name: Publish build log
+        if: failure()
+        run: |
+          set -euo pipefail
+          git config user.name "ssts-bot"
+          git config user.email "ssts-bot@users.noreply.github.com"
+          git checkout --orphan log-tmp || true
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          git add -f build.log >/dev/null 2>&1 || true
+          git commit -q -m "log ${GITHUB_RUN_NUMBER}" || true
+          git push -f origin log-tmp:buildlog || true

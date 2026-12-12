@@ -128,8 +128,9 @@ static BOOL gShowDiag = NO;
 static BOOL gGestureDone = NO;
 static double gCacheMTime = 0;
 
-/* 本版：不再画字幕浮层，改在 App 自己的窗口上挂「文稿」按钮（实现见文件末尾） */
-static void SDDocSetAvail(BOOL on);
+/* 本版：不再画字幕浮层，入口改成播放页顶栏的「封面 / AI文稿」胶囊（实现见文件末尾） */
+static void SDTabSetAvail(BOOL on);
+static void SDDocSetTab(BOOL on);
 
 /* 浮层位置（归一化中心点，0~1）。长按拖动后写进 NSUserDefaults，重启也保留。 */
 static CGFloat gPosX = 0.5;
@@ -646,12 +647,12 @@ static void SDRender(void) {
      * 诊断开关不参与 —— 否则排查时一开就把隐藏逻辑废掉。 */
     if (gLines.count == 0 || mismatch || noPlay) {
         if (!gWindow.hidden) gWindow.hidden = YES;
-        SDDocSetAvail(NO);
+        SDTabSetAvail(NO);
         return;
     }
     /* 字幕浮层停用：有稿就只把播放页那个「文稿」按钮点亮，界面交给正文页自己去画 */
     if (!gWindow.hidden) gWindow.hidden = YES;
-    SDDocSetAvail(YES);
+    SDTabSetAvail(YES);
 
     double dur = SDNum(info[MPMediaItemPropertyPlaybackDuration]);
     double elapsed = SDNum(info[MPNowPlayingInfoPropertyElapsedPlaybackTime]);
@@ -1085,29 +1086,22 @@ __attribute__((constructor)) static void SDEntry(void) {
 }
 
 /* ======================================================================
- * 播放页「文稿」按钮 + 全屏跟读页（替代字幕浮层）
+ * 播放页「封面 / AI文稿」+ 跟读页
  * ----------------------------------------------------------------------
  * 浮层那条老路的问题：它是盖在 App 上的一层字，永远不像 App 自己的界面。
- * 这一版改成：
- *   1) 在 App 自己的 UIWindow 上挂一个小圆按钮（不是独立窗口，跟着 App 走）；
- *      有稿 + 在播 才出现，没有就自动消失；
- *   2) 点按钮 push 一个原生全屏页：整集逐句排版，当前句高亮、自动滚到中间，
- *      点某一句可以直接跳到那句的位置；右上角可切换跟读 / 字号。
+ * 现在分两层：
+ *   1) 就地文稿（默认）：入口是播放页顶栏正中的「封面 / AI文稿」胶囊，
+ *      选 AI文稿 就在封面那块区域里铺开整集文稿，App 自己的进度条、上下集、
+ *      加入书架、倍速、定时 全部照常可见可点 —— 详见文件末尾；
+ *   2) 全屏跟读页（长按胶囊）：整集逐句排版、可调字号、自带进度条。
  * 数据、时间戳、集归属判定全部复用上面那套（gLines / SDIndexAt / gScriptCid）。
  * ====================================================================== */
 
-static UIButton *gDocBtn = nil;
 /* 文稿页要「按 App 自己的播放/暂停按钮」，实现在文件后面，这里先声明 */
 static UIView *SDFindAppPlayControl(UIView *root, UIView *skip, int depth);
 static BOOL SDActivateControl(UIView *v);
-static id gDocTarget = nil;
 static id gReaderVC = nil;
-static BOOL gDocOnScreen = NO;
-static CGPoint gDocCenter = {0, 0};
-static BOOL gDocCenterSet = NO;
 static CGFloat gDocFont = 17.5;
-
-static void SDDocSetAvail(BOOL on);
 
 /* App 自己的窗口（排除我们自己的浮层窗口） */
 static UIWindow *SDAppWindow(void) {
@@ -1191,7 +1185,19 @@ static NSString *SDTimeStr(double t) {
     return [NSString stringWithFormat:@"%d:%02d", s / 60, s % 60];
 }
 
+/* 墨色：亮底用近黑、暗底用近白。播放页的背景是封面氛围色，两种都可能出现，
+   写死白色在浅色封面 / 浅色主题下就是「白字看不见」。 */
+static BOOL gDocOnLight = NO;
+static UIColor *SDInk(CGFloat alpha) {
+    UIColor *base = gDocOnLight ? [UIColor colorWithWhite:0.06 alpha:1.0]
+                                : [UIColor colorWithWhite:1.00 alpha:1.0];
+    return [base colorWithAlphaComponent:alpha];
+}
+
 @interface SDReaderViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
+/* embedded = 作为播放页里的一块就地显示（不建顶栏和底部播放条，不自带进度条），
+   正文、滚动、高亮、点句跳转这些和全屏页完全同一套代码。 */
+@property (nonatomic, assign) BOOL embedded;
 @property (nonatomic, strong) UIView *bar;
 @property (nonatomic, strong) UILabel *epLab;
 @property (nonatomic, strong) UIButton *jumpBtn;
@@ -1366,6 +1372,25 @@ static NSString *SDTimeStr(double t) {
     [_dbgLab addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
                                                                         action:@selector(sdHudTap)]];
     [self.view addSubview:_dbgLab];
+
+    /* 就地模式（播放页里那一块）：只留正文。顶栏、底部播放条、诊断条整套摘掉，
+       背景交给外层容器画（页面氛围图），播放控制继续用 App 自己的。 */
+    if (self.embedded) {
+        [_bar removeFromSuperview];
+        _bar = nil;
+        [_playBar removeFromSuperview];
+        _playBar = nil;
+        _slider = nil;
+        _tLab = nil;
+        _dLab = nil;
+        _playBtn = nil;
+        [_dbgLab removeFromSuperview];
+        _dbgLab = nil;
+        self.hudOn = NO;
+        self.view.backgroundColor = UIColor.clearColor;
+        _table.backgroundColor = UIColor.clearColor;
+        _table.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1428,6 +1453,31 @@ static NSString *SDTimeStr(double t) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGSize s = self.view.bounds.size;
+
+    /* 就地模式：表格铺满整块，上下各留半屏内边距 —— 这样第一句和最后一句
+       都能滚到中线，和全屏页的手感一致（否则末尾几句永远到不了中间）。 */
+    if (self.embedded) {
+        _barH = 0.0;
+        _table.frame = CGRectMake(0, 0, s.width, s.height);
+        CGFloat pad = MAX(24.0, s.height / 2.0 - 30.0);
+        UIEdgeInsets in0 = _table.contentInset;
+        in0.top = pad;
+        in0.bottom = pad;
+        _table.contentInset = in0;
+        _table.scrollIndicatorInsets = UIEdgeInsetsMake(4.0, 0, 4.0, 0);
+        if (self.lastW > 1.0 && fabs(self.lastW - s.width) > 0.5) {
+            [self sdDropHeights];
+            self.anchorRow = -1;
+            self.lines = gLines ?: @[];
+            __weak SDReaderViewController *ws = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [ws.table reloadData];
+            });
+        }
+        self.lastW = s.width;
+        return;
+    }
+
     CGFloat top = self.view.safeAreaInsets.top;
     CGFloat bottom = self.view.safeAreaInsets.bottom;
     _barH = top + 46.0;
@@ -1480,6 +1530,11 @@ static NSString *SDTimeStr(double t) {
     self.tick = nil;
     [self.link invalidate];
     self.link = nil;
+    /* 就地模式没有自己的关闭按钮；被调用时按「切回封面」处理 */
+    if (self.embedded) {
+        SDDocSetTab(NO);
+        return;
+    }
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
@@ -1743,13 +1798,15 @@ static NSString *SDTimeStr(double t) {
         }
     }
 
-    AVPlayer *pl2 = gPlayer;
-    BOOL playing = (pl2 && pl2.rate > 0.01f);
-    NSString *img = playing ? @"pause.fill" : @"play.fill";
-    UIImageSymbolConfiguration *pcfg =
-        [UIImageSymbolConfiguration configurationWithPointSize:26.0 weight:UIImageSymbolWeightMedium];
-    if (![[_playBtn imageForState:UIControlStateNormal] isEqual:[UIImage systemImageNamed:img withConfiguration:pcfg]]) {
-        [_playBtn setImage:[UIImage systemImageNamed:img withConfiguration:pcfg] forState:UIControlStateNormal];
+    if (_playBtn) {
+        AVPlayer *pl2 = gPlayer;
+        BOOL playing = (pl2 && pl2.rate > 0.01f);
+        NSString *img = playing ? @"pause.fill" : @"play.fill";
+        UIImageSymbolConfiguration *pcfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:26.0 weight:UIImageSymbolWeightMedium];
+        if (![[_playBtn imageForState:UIControlStateNormal] isEqual:[UIImage systemImageNamed:img withConfiguration:pcfg]]) {
+            [_playBtn setImage:[UIImage systemImageNamed:img withConfiguration:pcfg] forState:UIControlStateNormal];
+        }
     }
 }
 
@@ -1950,9 +2007,11 @@ static NSString *SDTimeStr(double t) {
     c.lab.text = SDStr(ln[@"x"]);
     c.lab.font = [UIFont systemFontOfSize:gDocFont
                                   weight:(isCur ? UIFontWeightSemibold : UIFontWeightRegular)];
-    /* 当前句用柔和的淡蓝（#8CC0FF 一档），比原来的橙红柔和、久看不刺眼 */
-    c.lab.textColor = isCur ? [UIColor colorWithRed:0.55 green:0.78 blue:1.0 alpha:1.0]
-                            : [UIColor colorWithWhite:1.0 alpha:0.72];
+    /* 当前句用柔和的淡蓝（#8CC0FF 一档），比原来的橙红柔和、久看不刺眼；
+       浅色氛围页改用深蓝，白字在米色背景上根本看不清。 */
+    c.lab.textColor = isCur ? (gDocOnLight ? [UIColor colorWithRed:0.10 green:0.35 blue:0.72 alpha:1.0]
+                                           : [UIColor colorWithRed:0.55 green:0.78 blue:1.0 alpha:1.0])
+                            : SDInk(0.72);
     c.contentView.backgroundColor = UIColor.clearColor;
     return c;
 }
@@ -2022,115 +2081,637 @@ static void SDOpenDocPage(void) {
     [top presentViewController:r animated:YES completion:nil];
 }
 
-/* ---------------- 小圆按钮 ---------------- */
-@interface SDDocTarget : NSObject
-@end
+/* ======================================================================
+ *  播放页「封面 / AI文稿」胶囊 + 就地文稿
+ * ----------------------------------------------------------------------
+ * 老方案是「窗口上挂一个能拖的小圆按钮，点开一个盖住整页的模态页」，
+ * 视觉上永远像外挂。这一版把入口放回 App 自己的播放页：
+ *   · 顶栏正中一枚「封面 / AI文稿」胶囊（盖住那里的来源名，别处一概不动）；
+ *   · 选「AI文稿」时，就在封面 + 标题这块区域里就地铺开整集文稿，下面的
+ *     进度条、上/下一集、加入书架、倍速、定时 全是 App 自己的控件，照常能按；
+ *   · 长按胶囊 = 进全屏跟读页（原模态页，带字号和独立进度条）。
+ * 位置不写死：每次刷新都在视图树里找播放页独有的无障碍标签（加入书架 /
+ * 第 N/M 集·目录），拿它的上沿当文稿区下边界；顶栏底边从 safeTop+44 起算，
+ * 再用书签 / 目录图标的下沿修正。找不到就什么都不画 —— 绝不硬贴到别的页。
+ * ====================================================================== */
 
-@implementation SDDocTarget
-- (void)sdTapDoc:(UIButton *)b {
-    SDOpenDocPage();
+typedef struct {
+    BOOL ok;
+    __unsafe_unretained UIView *host;
+    CGRect panel;
+    CGRect pill;
+} SDGeom;
+
+static UIView *gTabPill = nil;
+static UILabel *gTabLblCover = nil;
+static UILabel *gTabLblDoc = nil;
+static UIView *gTabSel = nil;
+static __unsafe_unretained UIView *gTabHost = nil;
+
+static UIView *gDocBox = nil;
+static UIImageView *gDocBackdrop = nil;
+static UIView *gDocWash = nil;
+static UIButton *gDocJumpBtn = nil;
+static SDReaderViewController *gDocInline = nil;
+static BOOL gInlineUp = NO;
+
+static BOOL gTabOn = NO;
+static BOOL gTabAvail = NO;
+static BOOL gStyleDirty = YES;
+static SDGeom gGeom;
+static double gGeomAt = 0;
+static double gShotAt = 0;
+static NSString *gShotCid = nil;
+static UIImage *gPageShot = nil;
+static UIColor *gPillFill = nil;
+static CGRect gDocLastFrame = {0, 0, 0, 0};
+
+static void SDDocSetTab(BOOL on);
+static void SDTabTick(void);
+static void SDShowDump(void);
+
+/* ---------------- 页面底色 ---------------- */
+
+/* 播放页的背景是「封面氛围色」，每个源、每本书都不一样，写死黑或白都会错。
+   所以每次进播放页抓一张 12px 宽的全页缩略图：它既当文稿区的背景（拉大后
+   就是那层柔和渐变），也用来判断「该配深色字还是浅色字」。 */
+static UIImage *SDTinyShot(UIView *v) {
+    CGSize bs = v.bounds.size;
+    if (bs.width < 120.0 || bs.height < 240.0) return nil;
+    CGFloat scale = 12.0 / bs.width;
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *ren =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(12.0, MAX(24.0, round(bs.height * scale)))
+                                               format:fmt];
+    return [ren imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef c = ctx.CGContext;
+        CGContextScaleCTM(c, scale, scale);
+        [v drawViewHierarchyInRect:v.bounds afterScreenUpdates:NO];
+    }];
 }
-- (void)sdPanDoc:(UIPanGestureRecognizer *)p {
-    UIView *v = p.view;
-    if (!v.superview) return;
-    if (p.state == UIGestureRecognizerStateBegan) {
-        gDocCenter = v.center;
-        v.alpha = 0.55;
-    } else if (p.state == UIGestureRecognizerStateChanged) {
-        CGPoint d = [p translationInView:v.superview];
-        v.center = CGPointMake(gDocCenter.x + d.x, gDocCenter.y + d.y);
-    } else {
-        v.alpha = 0.92;
-        CGSize ws = v.superview.bounds.size;
-        CGFloat x = MAX(26.0, MIN(ws.width - 26.0, v.center.x));
-        CGFloat y = MAX(60.0, MIN(ws.height - 40.0, v.center.y));
-        v.center = CGPointMake(x, y);
-        gDocCenter = v.center;
-        gDocCenterSet = YES;
-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-        [ud setDouble:(double)x forKey:@"sdDocCx"];
-        [ud setDouble:(double)y forKey:@"sdDocCy"];
+
+/* 缩略图里纵向 [y0,y1] 这一段（0~1）的平均色 */
+static UIColor *SDShotColor(UIImage *img, CGFloat y0, CGFloat y1) {
+    CGImageRef cg = img.CGImage;
+    if (!cg) return nil;
+    CGFloat w = (CGFloat)CGImageGetWidth(cg), h = (CGFloat)CGImageGetHeight(cg);
+    if (w < 1.0 || h < 1.0) return nil;
+    CGRect cr = CGRectMake(0, y0 * h, w, MAX(1.0, (y1 - y0) * h));
+    CGImageRef sub = CGImageCreateWithImageInRect(cg, cr);
+    if (!sub) return nil;
+    unsigned char px[16 * 4] = {0};
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef c = CGBitmapContextCreate(px, 4, 4, 8, 16, cs,
+                                           kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (c) {
+        CGContextDrawImage(c, CGRectMake(0, 0, 4, 4), sub);
+        CGContextRelease(c);
     }
+    CGColorSpaceRelease(cs);
+    CGImageRelease(sub);
+    CGFloat r = 0, g = 0, b = 0;
+    for (int i = 0; i < 16; i++) {
+        r += px[i * 4];
+        g += px[i * 4 + 1];
+        b += px[i * 4 + 2];
+    }
+    return [UIColor colorWithRed:r / 16.0 / 255.0
+                           green:g / 16.0 / 255.0
+                            blue:b / 16.0 / 255.0
+                           alpha:1.0];
 }
-@end
 
-/* 文稿按钮：图标颜色必须跟着外观反向走（深色下白、浅色下黑），
-   跟 App 自带的书签图标一致。原来写死 0.92 白，浅色外观下几乎看不见。
-   用 labelColor 这个动态色，再在 trait 变化时显式重设一次兜底。 */
-@interface SDDocButton : UIButton
-@end
-
-@implementation SDDocButton
-- (void)sdApplyTint {
-    self.tintColor = UIColor.labelColor;
+static CGFloat SDLuma(UIColor *c) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (!c || ![c getRed:&r green:&g blue:&b alpha:&a]) return 0.5;
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
-- (void)traitCollectionDidChange:(UITraitCollection *)prev {
-    [super traitCollectionDidChange:prev];
-    [self sdApplyTint];
-}
-- (void)didMoveToWindow {
-    [super didMoveToWindow];
-    [self sdApplyTint];
-}
-@end
 
-static void SDDocBuildButton(void) {
-    if (gDocBtn) return;
-    if (!gDocTarget) gDocTarget = [[SDDocTarget alloc] init];
-    UIButton *b = [SDDocButton buttonWithType:UIButtonTypeCustom];
-    b.frame = CGRectMake(0, 0, 40.0, 40.0);
-    b.backgroundColor = UIColor.clearColor;
-    b.alpha = 1.0;
-    UIImageSymbolConfiguration *bcfg =
-        [UIImageSymbolConfiguration configurationWithPointSize:19.0 weight:UIImageSymbolWeightRegular];
-    [b setImage:[UIImage systemImageNamed:@"doc.text" withConfiguration:bcfg]
-        forState:UIControlStateNormal];
-    b.tintColor = UIColor.labelColor;
-    [b addTarget:gDocTarget action:@selector(sdTapDoc:) forControlEvents:UIControlEventTouchUpInside];
-    UIPanGestureRecognizer *pan =
-        [[UIPanGestureRecognizer alloc] initWithTarget:gDocTarget action:@selector(sdPanDoc:)];
-    pan.maximumNumberOfTouches = 1;
-    [b addGestureRecognizer:pan];
-    gDocBtn = b;
+/* ---------------- 无障碍元素收集 ---------------- */
 
-    if (!gDocCenterSet) {
-        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-        if ([ud objectForKey:@"sdDocCx"]) {
-            gDocCenter = CGPointMake([ud doubleForKey:@"sdDocCx"], [ud doubleForKey:@"sdDocCy"]);
-            gDocCenterSet = YES;
+/* SwiftUI 的界面没有可用的 UIView 结构，唯一稳定的抓手是无障碍标签。
+   播放页上「加入书架」「第 42 / 226 集 · 目录」这些串是它独有的，拿它们的
+   坐标就能反推出文稿区该占哪一块。预算 3000 个节点，超了就算了（宁可不动）。 */
+static NSArray *SDGather(UIView *root) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (!root) return out;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+    NSInteger budget = 3000;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v || v.hidden || v.alpha < 0.02) continue;
+        NSString *lab = v.accessibilityLabel;
+        if (lab.length == 0) lab = v.accessibilityIdentifier;
+        CGSize s = v.bounds.size;
+        if (lab.length > 0 && s.width >= 6.0 && s.height >= 6.0) {
+            [out addObject:@{ @"v" : v, @"l" : lab }];
+        }
+        NSArray *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--)
+            [stack addObject:subs[(NSUInteger)i]];
+    }
+    return out;
+}
+
+static BOOL SDHas(NSString *lab, NSString *key) {
+    return [lab rangeOfString:key].location != NSNotFound;
+}
+
+/* ---------------- 找播放页 + 算几何 ---------------- */
+
+static SDGeom SDComputeGeom(void) {
+    SDGeom g;
+    memset(&g, 0, sizeof(g));
+    UIWindow *w = SDAppWindow();
+    if (!w) return g;
+
+    /* 从根控制器一路往下，找第一个「视图树里带播放页标签」的控制器 */
+    NSMutableArray *chain = [NSMutableArray array];
+    UIViewController *vc = w.rootViewController;
+    while (vc) {
+        [chain addObject:vc];
+        vc = vc.presentedViewController;
+    }
+    NSArray *items = nil;
+    UIView *host = nil;
+    for (UIViewController *c in [chain reverseObjectEnumerator]) {
+        UIView *v = c.view;
+        if (!v || v.window != w) continue;
+        NSArray *tmp = SDGather(v);
+        BOOL hit = NO;
+        for (NSDictionary *d in tmp) {
+            NSString *l = d[@"l"];
+            if (SDHas(l, @"加入书架") || SDHas(l, @"跳过片头") ||
+                (SDHas(l, @"集") && SDHas(l, @"目录"))) {
+                hit = YES;
+                break;
+            }
+        }
+        if (hit) {
+            host = v;
+            items = tmp;
+            break;
         }
     }
-    if ([NSUserDefaults.standardUserDefaults objectForKey:@"sdDocFont"])
-        gDocFont = (CGFloat)[NSUserDefaults.standardUserDefaults doubleForKey:@"sdDocFont"];
+    if (!host) return g;
+
+    CGRect hb = host.bounds;
+    CGFloat W = hb.size.width, H = hb.size.height;
+    if (W < 200.0 || H < 400.0) return g;
+
+    CGFloat safeTop = host.safeAreaInsets.top;
+    CGFloat barBottom = safeTop + 44.0;   /* iOS 标准导航条高度，宿主顶栏也是这个规格 */
+    CGFloat barLeft = 62.0;               /* 左边那颗「收起」占掉的宽度 */
+    CGFloat barRight = W - 150.0;         /* 右边三个图标（目录 / 书签 / 章节） */
+    CGFloat rowY = -1.0;    /* 文稿区下边界（「加入书架」那一行的上沿） */
+    CGFloat faRow = -1.0;   /* 兜底：底部「倍速 / 定时」那一行的上沿 */
+
+    for (NSDictionary *d in items) {
+        UIView *v = d[@"v"];
+        NSString *l = d[@"l"];
+        CGRect r = [v convertRect:v.bounds toView:host];
+        if (CGRectIsEmpty(r) || r.size.width < 4.0) continue;
+
+        if (SDHas(l, @"加入书架")) {
+            rowY = (rowY < 0.0) ? r.origin.y : MIN(rowY, r.origin.y);
+        }
+        if (rowY < 0.0 && r.origin.y > safeTop + 120.0 && SDHas(l, @"集") && SDHas(l, @"目录")) {
+            rowY = r.origin.y;
+        }
+        if (faRow < 0.0 && r.origin.y > safeTop + 200.0 &&
+            (SDHas(l, @"倍速") || SDHas(l, @"定时") || SDHas(l, @"音量"))) {
+            faRow = r.origin.y;
+        }
+
+        /* 顶栏：只认贴着顶边那一排元素。它们的左右边界决定胶囊能占多宽 ——
+           胶囊要盖住正中的来源名，但绝不能压到「收起」和右边三个图标。
+           高度落在 34~50 之间的下沿才是顶栏真正的底边；44pt 的整行热区不算。 */
+        if (r.origin.y < safeTop + 70.0 && r.size.height > 4.0) {
+            if (r.origin.x < W * 0.5) barLeft = MAX(barLeft, CGRectGetMaxX(r) + 6.0);
+            else barRight = MIN(barRight, r.origin.x - 6.0);
+            CGFloat mb = CGRectGetMaxY(r);
+            if (mb > safeTop + 34.0 && mb < safeTop + 50.0 && mb + 6.0 > barBottom)
+                barBottom = mb + 6.0;
+        }
+    }
+    if (rowY < 0.0 && faRow > 0.0) rowY = faRow - 56.0;
+    if (rowY <= barBottom + 140.0) return g;
+
+    CGFloat panelTop = MAX(safeTop + 30.0, barBottom - 2.0);
+
+    /* 胶囊居中在「收起」和右侧图标之间的空档里，而不是死磕屏幕中线 */
+    CGFloat pillW = 164.0;
+    CGFloat gapL = barLeft, gapR = barRight;
+    if (gapR - gapL < pillW + 8.0) {
+        pillW = MAX(120.0, gapR - gapL - 8.0);
+        gapL = MAX(8.0, (W - pillW) / 2.0);
+        gapR = gapL + pillW;
+    }
+    CGFloat pillX = (gapL + gapR) / 2.0 - pillW / 2.0;
+    pillX = MAX(gapL, MIN(gapR - pillW, pillX));
+
+    g.ok = YES;
+    g.host = host;
+    g.panel = CGRectMake(0.0, panelTop, W, MAX(120.0, rowY - 10.0 - panelTop));
+    g.pill = CGRectMake(pillX, safeTop + 6.0, pillW, 32.0);
+    return g;
 }
 
-/* 由 SDRender 每 0.2 秒驱动：有稿且在播才挂出来。 */
-static void SDDocSetAvail(BOOL on) {
+/* ---------------- 胶囊 ---------------- */
+
+@interface SDTabTarget : NSObject
+@end
+
+@implementation SDTabTarget
+- (void)sdTapCover:(id)s { SDDocSetTab(NO); }
+- (void)sdTapDoc:(id)s { SDDocSetTab(YES); }
+- (void)sdJumpTap:(id)s {
+    if (gDocInline) [gDocInline sdJumpNow];
+}
+- (void)sdLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) SDOpenDocPage();
+}
+- (void)sdTripleTap:(UITapGestureRecognizer *)t {
+    if (t.state == UIGestureRecognizerStateEnded) SDShowDump();
+}
+@end
+
+static SDTabTarget *gTabTarget = nil;
+
+static UILabel *SDTabMakeLabel(NSString *text, CGRect frame) {
+    UILabel *l = [[UILabel alloc] initWithFrame:frame];
+    l.text = text;
+    l.textAlignment = NSTextAlignmentCenter;
+    l.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
+    l.userInteractionEnabled = YES;
+    l.backgroundColor = UIColor.clearColor;
+    return l;
+}
+
+static void SDTabBuildPill(void) {
+    if (gTabPill) return;
+    /* 上次停在「AI文稿」这一页的话，这次进播放页还停在那儿 */
+    static BOOL restored = NO;
+    if (!restored) {
+        restored = YES;
+        gTabOn = [NSUserDefaults.standardUserDefaults boolForKey:@"sdDocTabOn"];
+    }
+    if (!gTabTarget) gTabTarget = [[SDTabTarget alloc] init];
+
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 164, 32)];
+    p.layer.cornerRadius = 16.0;
+    p.layer.cornerCurve = kCACornerCurveContinuous;
+    p.layer.borderWidth = 0.5;
+    p.clipsToBounds = YES;
+
+    /* 选中格：跟着当前 tab 滑动，比「两个按钮各自反色」更像原生分段控件 */
+    gTabSel = [[UIView alloc] initWithFrame:CGRectMake(3, 3, 79, 26)];
+    gTabSel.layer.cornerRadius = 13.0;
+    gTabSel.layer.cornerCurve = kCACornerCurveContinuous;
+    gTabSel.userInteractionEnabled = NO;
+    [p addSubview:gTabSel];
+
+    gTabLblCover = SDTabMakeLabel(@"封面", CGRectMake(3, 3, 79, 26));
+    gTabLblDoc = SDTabMakeLabel(@"AI文稿", CGRectMake(82, 3, 79, 26));
+    [p addSubview:gTabLblCover];
+    [p addSubview:gTabLblDoc];
+
+    [gTabLblCover addGestureRecognizer:
+        [[UITapGestureRecognizer alloc] initWithTarget:gTabTarget action:@selector(sdTapCover:)]];
+    [gTabLblDoc addGestureRecognizer:
+        [[UITapGestureRecognizer alloc] initWithTarget:gTabTarget action:@selector(sdTapDoc:)]];
+
+    /* 长按胶囊 = 全屏跟读页；连点三下 = 布局自检（把识别到的元素坐标列出来） */
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:gTabTarget action:@selector(sdLongPress:)];
+    lp.minimumPressDuration = 0.7;
+    [p addGestureRecognizer:lp];
+    UITapGestureRecognizer *tt =
+        [[UITapGestureRecognizer alloc] initWithTarget:gTabTarget action:@selector(sdTripleTap:)];
+    tt.numberOfTapsRequired = 3;
+    [p addGestureRecognizer:tt];
+
+    gTabPill = p;
+}
+
+static void SDTabUpdatePillStyle(void) {
+    if (!gTabPill) return;
+    /* 胶囊宽度跟着顶栏空档走（右边有三个图标，不一定能占满 164），
+       两格宽度每次按实际宽度重算。 */
+    CGFloat w = gTabPill.bounds.size.width;
+    if (w < 80.0) w = 164.0;
+    CGFloat half = (w - 6.0) / 2.0;
+    gTabLblCover.frame = CGRectMake(3.0, 3.0, half, 26.0);
+    gTabLblDoc.frame = CGRectMake(3.0 + half, 3.0, half, 26.0);
+
+    gTabPill.backgroundColor = gPillFill ?: [UIColor colorWithWhite:0.10 alpha:1.0];
+    gTabPill.layer.borderColor = SDInk(0.12).CGColor;
+    gTabSel.backgroundColor = SDInk(0.16);
+    gTabLblCover.textColor = gTabOn ? SDInk(0.58) : SDInk(1.0);
+    gTabLblDoc.textColor = gTabOn ? SDInk(1.0) : SDInk(0.58);
+    gTabLblCover.font = [UIFont systemFontOfSize:13.0
+                                         weight:(gTabOn ? UIFontWeightRegular : UIFontWeightSemibold)];
+    gTabLblDoc.font = [UIFont systemFontOfSize:13.0
+                                       weight:(gTabOn ? UIFontWeightSemibold : UIFontWeightRegular)];
+    CGRect r = CGRectMake(gTabOn ? 3.0 + half : 3.0, 3.0, half, 26.0);
+    if (!CGRectEqualToRect(gTabSel.frame, r)) {
+        [UIView animateWithDuration:0.18
+                              delay:0.0
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+                             gTabSel.frame = r;
+                         }
+                         completion:nil];
+    }
+}
+
+/* ---------------- 就地文稿 ---------------- */
+
+static void SDDocBuildBox(void) {
+    if (gDocBox) return;
+    if (!gTabTarget) gTabTarget = [[SDTabTarget alloc] init];
+
+    UIView *b = [[UIView alloc] initWithFrame:CGRectZero];
+    b.clipsToBounds = YES;
+    b.backgroundColor = UIColor.clearColor;
+
+    gDocBackdrop = [[UIImageView alloc] initWithFrame:CGRectZero];
+    gDocBackdrop.contentMode = UIViewContentModeScaleToFill;
+    gDocBackdrop.userInteractionEnabled = NO;
+    [b addSubview:gDocBackdrop];
+
+    gDocWash = [[UIView alloc] initWithFrame:CGRectZero];
+    gDocWash.userInteractionEnabled = NO;
+    [b addSubview:gDocWash];
+
+    /* 正文直接复用全屏跟读页那套排字 / 逐帧跟随 / 点句跳转，只是不建它自己的
+       顶栏和底部播放条（embedded），滚动和校正逻辑不必再写一遍。 */
+    gDocInline = [[SDReaderViewController alloc] initWithNibName:nil bundle:nil];
+    gDocInline.embedded = YES;
+    [gDocInline loadViewIfNeeded];
+    gDocInline.view.frame = b.bounds;
+    gDocInline.view.backgroundColor = UIColor.clearColor;
+    gDocInline.view.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [b addSubview:gDocInline.view];
+
+    gDocJumpBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [gDocJumpBtn setTitle:@"回到当前" forState:UIControlStateNormal];
+    gDocJumpBtn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
+    gDocJumpBtn.layer.cornerRadius = 13.0;
+    gDocJumpBtn.clipsToBounds = YES;
+    gDocJumpBtn.hidden = YES;
+    [gDocJumpBtn addTarget:gTabTarget
+                    action:@selector(sdJumpTap:)
+          forControlEvents:UIControlEventTouchUpInside];
+    [b addSubview:gDocJumpBtn];
+
+    gDocBox = b;
+    gDocLastFrame = CGRectZero;
+}
+
+static void SDDocLayout(void) {
+    if (!gDocBox) return;
+    CGRect bs = gDocBox.bounds;
+    if (CGRectEqualToRect(bs, gDocLastFrame)) return;
+    gDocLastFrame = bs;
+    gDocBackdrop.frame = bs;
+    gDocWash.frame = bs;
+    gDocInline.view.frame = bs;
+    gDocJumpBtn.frame = CGRectMake((bs.size.width - 96.0) / 2.0, bs.size.height - 40.0, 96.0, 26.0);
+    [gDocBox bringSubviewToFront:gDocJumpBtn];
+    [gDocInline.view setNeedsLayout];
+}
+
+static void SDDocShow(UIView *host, CGRect rect) {
+    SDDocBuildBox();
+    BOOL fresh = (gDocBox.superview != host);
+    if (fresh) {
+        [gDocBox removeFromSuperview];
+        gDocBox.alpha = 1.0;
+        [host addSubview:gDocBox];
+    }
+    gDocBox.frame = rect;
+    gDocBackdrop.image = gPageShot;
+    gDocWash.backgroundColor = SDInk(0.06);
+    SDDocLayout();
+    gDocBox.hidden = NO;
+
+    if (!gInlineUp) {
+        gInlineUp = YES;
+        [gDocInline viewWillAppear:NO];
+        [gDocInline viewDidAppear:NO];
+    }
+    if (fresh) {
+        gDocBox.alpha = 0.0;
+        [UIView animateWithDuration:0.16
+                         animations:^{
+                             gDocBox.alpha = 1.0;
+                         }];
+    }
+    gDocJumpBtn.hidden = gDocInline.follow;
+}
+
+static void SDDocHide(void) {
+    if (gInlineUp) {
+        gInlineUp = NO;
+        if (gDocInline.isViewLoaded) {
+            [gDocInline viewWillDisappear:NO];
+            [gDocInline viewDidDisappear:NO];
+        }
+    }
+    if (gDocBox && gDocBox.superview) [gDocBox removeFromSuperview];
+    gDocLastFrame = CGRectZero;
+}
+
+static void SDDocSetTab(BOOL on) {
+    gTabOn = on;
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:@"sdDocTabOn"];
+    SDTabUpdatePillStyle();
+    if (!on) {
+        SDDocHide();
+        gStyleDirty = YES;   /* 下次进文稿重新抓一次氛围图 */
+    }
+    SDTabTick();
+}
+
+/* ---------------- 每次刷新 ---------------- */
+
+static void SDTabTick(void) {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ SDDocSetAvail(on); });
+        dispatch_async(dispatch_get_main_queue(), ^{ SDTabTick(); });
         return;
     }
-    gDocOnScreen = on;
+    if (!gTabAvail || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        if (gTabPill && !gTabPill.hidden) gTabPill.hidden = YES;
+        SDDocHide();
+        return;
+    }
+
+    double now = CACurrentMediaTime();
+    if (now - gGeomAt > 0.3 || !gGeom.ok) {
+        gGeomAt = now;
+        gGeom = SDComputeGeom();
+    }
+    if (!gGeom.ok || !gGeom.host) {
+        if (gTabPill && !gTabPill.hidden) gTabPill.hidden = YES;
+        SDDocHide();
+        return;
+    }
+
+    UIView *host = gGeom.host;
+    BOOL docUp = (gDocBox.superview != nil);
+
+    /* 氛围图：换了集 / 换了书 / 刚从文稿退回封面才重抓（一次几毫秒）。
+       文稿开着的时候绝不抓 —— 否则抓到的就是文稿自己。 */
+    BOOL needShot = (gPageShot == nil) || gStyleDirty ||
+                    ![gShotCid isEqualToString:(gScriptCid ?: @"")] ||
+                    (!docUp && now - gShotAt > 4.0);
+    if (needShot && !docUp) {
+        UIImage *shot = SDTinyShot(host);
+        if (shot) {
+            gPageShot = shot;
+            gPillFill = SDShotColor(shot, 0.0, 0.09);
+            gDocOnLight = (SDLuma(SDShotColor(shot, 0.20, 0.45)) > 0.58);
+            gShotAt = now;
+            gShotCid = gScriptCid;
+            gStyleDirty = NO;
+        }
+    }
+
+    SDTabBuildPill();
+    if (gTabPill.superview != host) {
+        [gTabPill removeFromSuperview];
+        [host addSubview:gTabPill];
+        SDTabUpdatePillStyle();
+    }
+    if (!CGRectEqualToRect(gTabPill.frame, gGeom.pill)) {
+        gTabPill.frame = gGeom.pill;
+        SDTabUpdatePillStyle();
+    }
+    if (gTabPill.hidden) gTabPill.hidden = NO;
+    [host bringSubviewToFront:gTabPill];
+
+    if (gTabOn) {
+        SDDocShow(host, gGeom.panel);
+        [host bringSubviewToFront:gTabPill];
+        gTabHost = host;
+    } else if (docUp) {
+        SDDocHide();
+    }
+}
+
+static void SDTabSetAvail(BOOL on) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ SDTabSetAvail(on); });
+        return;
+    }
+    gTabAvail = on;
+
+    /* 兜底入口：万一几何没算出来（胶囊不出现），还能用「双指连点三下」
+       把布局自检叫出来 —— 不然在真机上就完全瞎了。 */
+    static BOOL gestureDone = NO;
+    if (on && !gestureDone) {
+        UIWindow *w = SDAppWindow();
+        if (w) {
+            gestureDone = YES;
+            if (!gTabTarget) gTabTarget = [[SDTabTarget alloc] init];
+            UITapGestureRecognizer *t =
+                [[UITapGestureRecognizer alloc] initWithTarget:gTabTarget
+                                                        action:@selector(sdTripleTap:)];
+            t.numberOfTapsRequired = 3;
+            t.numberOfTouchesRequired = 2;
+            [w addGestureRecognizer:t];
+        }
+    }
+    SDTabTick();
+}
+
+/* ---------------- 布局自检（连点胶囊三下） ---------------- */
+
+@interface SDDumpViewController : UIViewController
+@property (nonatomic, copy) NSString *text;
+@end
+
+@implementation SDDumpViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1.0];
+
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectZero];
+    tv.editable = NO;
+    tv.backgroundColor = UIColor.clearColor;
+    tv.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    tv.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    tv.text = self.text;
+    tv.tag = 201;
+    [self.view addSubview:tv];
+
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:@"复制" forState:UIControlStateNormal];
+    b.tag = 202;
+    [b addTarget:self action:@selector(sdCopy) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:b];
+
+    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem];
+    [x setTitle:@"关闭" forState:UIControlStateNormal];
+    x.tag = 203;
+    [x addTarget:self action:@selector(sdClose) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:x];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize s = self.view.bounds.size;
+    CGFloat top = self.view.safeAreaInsets.top;
+    UITextView *tv = (UITextView *)[self.view viewWithTag:201];
+    tv.frame = CGRectMake(8, top + 44, s.width - 16, s.height - top - 44 - 60);
+    [(UIButton *)[self.view viewWithTag:202] setFrame:CGRectMake(8, top, 80, 40)];
+    [(UIButton *)[self.view viewWithTag:203] setFrame:CGRectMake(s.width - 88, top, 80, 40)];
+}
+
+- (void)sdCopy {
+    UIPasteboard.generalPasteboard.string = self.text;
+}
+- (void)sdClose {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
+static void SDShowDump(void) {
+    UIViewController *top = SDTopViewController();
+    if (!top) return;
+    NSMutableString *s = [NSMutableString string];
     UIWindow *w = SDAppWindow();
-    BOOL usable = on && w && !gReaderVC &&
-                  UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
-                  gLines.count > 0;
-    if (!usable) {
-        if (gDocBtn && !gDocBtn.hidden) gDocBtn.hidden = YES;
-        return;
+    SDGeom g = SDComputeGeom();
+    [s appendFormat:@"win=%@ %.0fx%.0f safe=%.0f\n", NSStringFromClass(w.class),
+                   w.bounds.size.width, w.bounds.size.height, w.safeAreaInsets.top];
+    [s appendFormat:@"geom ok=%d host=%@\npanel=%@\npill=%@\n",
+                   (int)g.ok, NSStringFromClass(g.host.class),
+                   NSStringFromCGRect(g.panel), NSStringFromCGRect(g.pill)];
+    [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d\n",
+                   (unsigned long)gLines.count, gScriptCid ?: @"", gScriptEp ?: @"",
+                   (int)gDocOnLight];
+    UIViewController *vc = w.rootViewController;
+    while (vc) {
+        [s appendFormat:@"vc: %@\n", NSStringFromClass(vc.class)];
+        vc = vc.presentedViewController;
     }
-    SDDocBuildButton();
-    if (gDocBtn.superview != w) {
-        [gDocBtn removeFromSuperview];
-        [w addSubview:gDocBtn];
+    if (g.host) {
+        [s appendString:@"---- a11y ----\n"];
+        for (NSDictionary *d in SDGather(g.host)) {
+            UIView *v = d[@"v"];
+            CGRect r = [v convertRect:v.bounds toView:g.host];
+            [s appendFormat:@"%@ (%.0f,%.0f,%.0f,%.0f) %@\n",
+                          NSStringFromClass(v.class), r.origin.x, r.origin.y,
+                          r.size.width, r.size.height, d[@"l"]];
+        }
     }
-    if (!gDocCenterSet) {
-        CGFloat top = w.safeAreaInsets.top;
-        /* 顶栏右侧从右往左依次是：章节列表、书签 —— 文稿按钮放书签左边那一格 */
-        gDocCenter = CGPointMake(w.bounds.size.width - 102.0, top + 23.0);
-        gDocCenterSet = YES;
-    }
-    gDocBtn.center = gDocCenter;
-    if (gDocBtn.hidden) gDocBtn.hidden = NO;
-    if (w.subviews.lastObject != gDocBtn) [w bringSubviewToFront:gDocBtn];
+    SDDumpViewController *d = [[SDDumpViewController alloc] initWithNibName:nil bundle:nil];
+    d.text = s;
+    d.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    [top presentViewController:d animated:YES completion:nil];
 }
