@@ -598,6 +598,17 @@ static void SDRender(void) {
         gAudWhy = nil;
         gAudCT = -1;
         gAudRateAt = 0;
+        /* 切集后 1.2 秒补一次激活（幂等，没有副作用）：宿主换集时偶尔忘了
+           setActive:YES，就会出现「进度在走却没声」。先手把它补上，
+           补上了就听不到异常；补不上还有 SDAudioWatch 那套 pause/play 兜底。 */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            AVPlayer *pp = gPlayer;
+            if (pp && pp.rate > 0.05f) {
+                NSError *e = nil;
+                [AVAudioSession.sharedInstance setActive:YES error:&e];
+            }
+        });
     }
 
     /* 一个播放器都没有：App 重启后没点播，沙盒里的旧稿不该继续走字幕。给 3 秒宽限，
@@ -991,8 +1002,11 @@ static void SDAudioWatch(void) {
     if (gAudRateAt <= 0) { gAudRateAt = now; return; }
     if (now - gAudRateAt < 0.8) return;    /* 起播 0.8 秒内不判，免得开局就误动 */
 
+    /* 「有没有接上输出」只能侧面看：AVAudioSession 没有公开的 isActive，
+       但未激活时 currentRoute.outputs 是空的 —— 这就是「在播却没声」最硬的证据。
+       另一条证据是播放器时间停住（rate>0 却不走），那是线路卡死。 */
     AVAudioSession *se = AVAudioSession.sharedInstance;
-    BOOL act = se.isActive;
+    BOOL noRoute = (se.currentRoute.outputs.count == 0);
 
     BOOL frozen = NO;
     if (gAudCT >= 0 && fabs(t - gAudCT) < 0.08) {
@@ -1002,17 +1016,18 @@ static void SDAudioWatch(void) {
         gAudCTAt = now;
     }
 
-    if (act && !frozen) return;            /* 一切正常，什么都不做 */
+    if (!noRoute && !frozen) return;       /* 一切正常，什么都不做 */
 
     if (now - gAudFixAt < 12.0 || gAudFixes >= 5) return;
     gAudFixAt = now;
     gAudFixes++;
     gAudWhy = [NSString stringWithFormat:@"%@%@/%@",
-               act ? @"" : @"nosess", frozen ? @"frozen" : @"ok",
+               noRoute ? @"noroute" : @"", frozen ? @"frozen" : @"",
                se.currentRoute.outputs.firstObject.portType ?: @"-"];
 
-    /* 先补激活，再走一次「暂停 → 播放」—— 就是用户手点的那两下 */
-    if (!act) { NSError *e = nil; [se setActive:YES error:&e]; }
+    /* 先补激活（幂等），再走一次「暂停 → 播放」—— 就是用户手点的那两下 */
+    NSError *sErr = nil;
+    [se setActive:YES error:&sErr];
     if (p) {
         [p pause];
         AVPlayer *pp = p;
