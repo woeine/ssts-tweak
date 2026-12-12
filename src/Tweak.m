@@ -2077,7 +2077,6 @@ static void SDOpenDocPage(void) {
     r.modalPresentationStyle = UIModalPresentationOverFullScreen;
     r.modalTransitionStyle = UIModalTransitionStyleCoverVertical;
     gReaderVC = r;
-    if (gDocBtn) gDocBtn.hidden = YES;
     [top presentViewController:r animated:YES completion:nil];
 }
 
@@ -2552,7 +2551,9 @@ static void SDTabTick(void) {
     }
 
     double now = CACurrentMediaTime();
-    if (now - gGeomAt > 0.3 || !gGeom.ok) {
+    /* 视图树 + 无障碍标签的遍历不便宜，0.6 秒一次足够（换页/换集的滞后最多半秒），
+       但文稿的滚动完全不受影响 —— 那是 CADisplayLink 在跑。 */
+    if (now - gGeomAt > 0.6) {
         gGeomAt = now;
         gGeom = SDComputeGeom();
     }
