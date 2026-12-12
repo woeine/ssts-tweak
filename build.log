@@ -1,0 +1,4 @@
+src/Tweak.m:995:19: error: property 'isActive' not found on object of type 'AVAudioSession *'
+  995 |     BOOL act = se.isActive;
+      |                   ^
+1 error generated.
