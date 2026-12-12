@@ -1,0 +1,10 @@
+src/Tweak.m:2255:24: error: implicit conversion of an indirect pointer to an Objective-C pointer to 'NSMutableArray *' is disallowed with ARC
+ 2255 |     SDGatherNode(root, &out, &budget);
+      |                        ^~~~
+src/Tweak.m:2255:24: warning: incompatible pointer types passing 'NSMutableArray *__strong *' to parameter of type 'NSMutableArray *' [-Wincompatible-pointer-types]
+ 2255 |     SDGatherNode(root, &out, &budget);
+      |                        ^~~~
+src/Tweak.m:2202:51: note: passing argument to parameter 'out' here
+ 2202 | static void SDGatherNode(id node, NSMutableArray *out, NSInteger *budget) {
+      |                                                   ^
+1 warning and 1 error generated.
