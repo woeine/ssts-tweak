@@ -1228,6 +1228,7 @@ static UIColor *SDInk(CGFloat alpha) {
 @property (nonatomic, assign) NSInteger tickN;
 @property (nonatomic, assign) CGFloat barH;
 @property (nonatomic, assign) CGFloat lastW;
+@property (nonatomic, assign) CGFloat lastH;
 @property (nonatomic, strong) CADisplayLink *link;
 @property (nonatomic, strong) NSMutableArray *mids;   // 每行中线的 content-y
 @property (nonatomic, assign) CGFloat contentH;
@@ -1475,6 +1476,17 @@ static UIColor *SDInk(CGFloat alpha) {
             });
         }
         self.lastW = s.width;
+
+        /* 高度变了（首次铺开 / 窗口尺寸变化）中线就变了，得把当前句重新钉回中间；
+           否则会一直停在旧的中线位置，看起来永远是偏上的。 */
+        if (fabs(self.lastH - s.height) > 1.0) {
+            self.lastH = s.height;
+            self.anchorRow = -1;
+            __weak SDReaderViewController *ws = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [ws sdJumpNow];
+            });
+        }
         return;
     }
 
@@ -2298,7 +2310,9 @@ static BOOL SDFindSeekRow(UIView *host, CGRect *sliderRect, CGFloat *rowTop) {
     if (!best) return NO;
     *sliderRect = bestR;
 
-    /* 紧贴进度条上方、横向占大半屏、高度像「一行」的那一层 */
+    /* 紧贴进度条上方、横向占大半屏、高度像「一行」的那一层。
+       这个窗口尺寸会变（实测 320x693 → 320x664），行与进度条的间距也随之变，
+       所以取「最靠下的那个候选」，宁可取窄一点，也不能压到那一行。 */
     CGFloat row = -1.0;
     stack = [NSMutableArray arrayWithObject:host];
     budget = 6000;
@@ -2309,15 +2323,15 @@ static BOOL SDFindSeekRow(UIView *host, CGRect *sliderRect, CGFloat *rowTop) {
         CGRect wr = [v convertRect:v.bounds toView:nil];
         CGRect r = win ? [host convertRect:wr fromView:win] : wr;
         CGFloat near = bestR.origin.y - CGRectGetMaxY(r);
-        if (r.size.width >= hostW * 0.55 && r.size.height > 8.0 && r.size.height <= 64.0 &&
-            near > -2.0 && near < 26.0) {
-            if (row < 0.0 || r.origin.y < row) row = r.origin.y;
+        if (r.size.width >= hostW * 0.55 && r.size.height >= 16.0 && r.size.height <= 64.0 &&
+            near > -12.0 && near < 70.0) {
+            if (row < 0.0 || r.origin.y > row) row = r.origin.y;
         }
         NSArray *subs = v.subviews;
         for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--)
             [stack addObject:subs[(NSUInteger)i]];
     }
-    if (row < 0.0) row = bestR.origin.y - 41.0;   /* 实测：进度条上方 ~41pt 就是那一行 */
+    if (row < 0.0) row = bestR.origin.y - 44.0;   /* 兜底：行高 + 间距 ≈ 44pt */
     *rowTop = row;
     return YES;
 }
@@ -2337,7 +2351,10 @@ static SDGeom SDComputeGeom(void) {
         CGFloat RW = rootView.bounds.size.width, RH = rootView.bounds.size.height;
         CGFloat safeTop = rootView.safeAreaInsets.top;
         CGFloat top = safeTop + 46.0;      /* 顶栏底（实测 83 = safe 39 + 44）再让 2pt */
-        CGFloat bottom = rowTop - 8.0;     /* 「集数 · 加入书架」那一行上方 */
+        CGFloat bottom = rowTop - 6.0;     /* 「集数 · 加入书架」那一行上方 */
+        /* 再压一道硬上界：不管行探测命中与否，绝不越过进度条上方 44pt —— 
+           这一行（集数/加入书架）是 App 自己的控件，盖住一半最难看。 */
+        bottom = MIN(bottom, srect.origin.y - 44.0);
         if (RW >= 200.0 && RH >= 400.0 && bottom - top >= 140.0) {
             /* 胶囊放在「收起」和右侧三个图标之间的空档里。
                这两侧的宽度拿不到标签就只能按比例取，左右各留足余量。 */
@@ -2627,7 +2644,11 @@ static void SDDocShow(UIView *host, CGRect rect) {
     }
     gDocBox.frame = rect;
     gDocBackdrop.image = gPageShot;
-    gDocWash.backgroundColor = SDInk(0.06);
+    /* 氛围图只是底，真正决定能不能看清字的是这层遮罩：
+       暗封面压黑、浅封面压白（配深色字），一路压到文字挑得出来为止。
+       之前只给 6% 太淡，封面上的亮斑会直接顶在字后面。 */
+    gDocWash.backgroundColor = gDocOnLight ? [UIColor colorWithWhite:1.0 alpha:0.62]
+                                           : [UIColor colorWithWhite:0.02 alpha:0.55];
     SDDocLayout();
     gDocBox.hidden = NO;
 
