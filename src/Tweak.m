@@ -2357,7 +2357,7 @@ static SDGeom SDComputeGeom(void) {
     if (SDFindSeekRow(rootView, &srect, &rowTop)) {
         CGFloat RW = rootView.bounds.size.width, RH = rootView.bounds.size.height;
         CGFloat safeTop = rootView.safeAreaInsets.top;
-        CGFloat top = safeTop + 46.0;      /* 顶栏底（实测 83 = safe 39 + 44）再让 2pt */
+        CGFloat top = safeTop + 40.0;      /* 顶着胶囊下沿（胶囊 39+6~77），不留缝 */
         /* 底边直接切到进度条上方 8pt：参考稿里 AI文稿 页就是「胶囊 → 整屏文稿 →
            进度条」，中间那行「第 N/M 集 · 加入书架 · 目录」本来就该被文稿顶掉。
            之前想保住它，结果只能半盖 —— 文字压在控件上，比盖掉难看得多。
@@ -2654,6 +2654,14 @@ static void SDDocShow(UIView *host, CGRect rect) {
     }
     gDocBox.frame = rect;
     gDocBackdrop.image = gPageShot;
+    /* 氛围图只取「面板这一块」对应的部分：整页缩略图最上面那条是顶栏（浅色），
+       直接整张拉大会在文稿顶端留出一条亮带，看着就像没盖住、留了个边。 */
+    CGFloat hostH = host.bounds.size.height;
+    if (hostH > 1.0) {
+        gDocBackdrop.layer.contentsRect =
+            CGRectMake(0.0, MAX(0.0, rect.origin.y / hostH), 1.0,
+                       MAX(0.08, rect.size.height / hostH));
+    }
     /* 氛围图只是底，真正决定能不能看清字的是这层遮罩：
        暗封面压黑、浅封面压白（配深色字），一路压到文字挑得出来为止。
        之前只给 6% 太淡，封面上的亮斑会直接顶在字后面。 */
