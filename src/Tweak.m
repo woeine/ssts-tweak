@@ -2142,8 +2142,10 @@ static double gShotAt = 0;
 static NSString *gShotCid = nil;
 static UIImage *gPageShot = nil;
 static UIColor *gPillFill = nil;
+static BOOL gPillOnLight = NO;      /* 胶囊底色深浅，独立于文稿明暗：两处取色区域不同，不能共用一套字色 */
 static UIColor *gPanelFill = nil;   /* 文稿底衬：面板那一块的平均色（纯色，不带图案） */
 static CGRect gDocLastFrame = {0, 0, 0, 0};
+static CAGradientLayer *gDocFade = nil;   /* 文稿上下渐隐（首末句不再被面板边缘切成半行） */
 
 static void SDDocSetTab(BOOL on);
 static void SDTabTick(void);
@@ -2358,7 +2360,7 @@ static SDGeom SDComputeGeom(void) {
     if (SDFindSeekRow(rootView, &srect, &rowTop)) {
         CGFloat RW = rootView.bounds.size.width, RH = rootView.bounds.size.height;
         CGFloat safeTop = rootView.safeAreaInsets.top;
-        CGFloat top = safeTop + 40.0;      /* 顶着胶囊下沿（胶囊 39+6~77），不留缝 */
+        CGFloat top = safeTop + 38.0;      /* 胶囊 = safeTop+6，高 32 → 下沿 safeTop+38，正好贴住 */
         /* 底边直接切到进度条上方 8pt：参考稿里 AI文稿 页就是「胶囊 → 整屏文稿 →
            进度条」，中间那行「第 N/M 集 · 加入书架 · 目录」本来就该被文稿顶掉。
            之前想保住它，结果只能半盖 —— 文字压在控件上，比盖掉难看得多。
@@ -2372,9 +2374,12 @@ static SDGeom SDComputeGeom(void) {
             CGFloat cx = (gapL + gapR) / 2.0;
             g.ok = YES;
             g.host = rootView;
-            g.panel = CGRectMake(0.0, top, RW, bottom - top);
-            g.pill = CGRectMake(MAX(gapL, MIN(gapR - pillW, cx - pillW / 2.0)),
-                                safeTop + 6.0, pillW, 32.0);
+            /* 取整：底边原本是 480.67-8=472.67 这种带小数的值，面板与表格每秒
+               按小数重排就是「抖」的残余来源，整数化后彻底稳定。 */
+            CGFloat ph = round(bottom) - round(top);
+            g.panel = CGRectMake(0.0, round(top), round(RW), ph);
+            g.pill = CGRectMake(round(MAX(gapL, MIN(gapR - pillW, cx - pillW / 2.0))),
+                                round(safeTop + 6.0), pillW, 32.0);
             return g;
         }
     }
@@ -2565,10 +2570,14 @@ static void SDTabUpdatePillStyle(void) {
     gTabLblDoc.frame = CGRectMake(3.0 + half, 3.0, half, 26.0);
 
     gTabPill.backgroundColor = gPillFill ?: [UIColor colorWithWhite:0.10 alpha:1.0];
-    gTabPill.layer.borderColor = SDInk(0.12).CGColor;
-    gTabSel.backgroundColor = SDInk(0.16);
-    gTabLblCover.textColor = gTabOn ? SDInk(0.58) : SDInk(1.0);
-    gTabLblDoc.textColor = gTabOn ? SDInk(1.0) : SDInk(0.58);
+    /* 胶囊的字/边/选中块按「胶囊自己的底色」决定深浅。之前借用文稿那套 SDInk，
+       遇到顶栏和封面亮度相反的书（深顶栏 + 浅封面）就会变成深底深字，直接看不见。 */
+    UIColor *ink = gPillOnLight ? [UIColor colorWithWhite:0.06 alpha:1.0]
+                                : [UIColor colorWithWhite:1.00 alpha:1.0];
+    gTabPill.layer.borderColor = [ink colorWithAlphaComponent:(gPillOnLight ? 0.14 : 0.12)].CGColor;
+    gTabSel.backgroundColor = [ink colorWithAlphaComponent:(gTabOn ? 0.18 : 0.14)];
+    gTabLblCover.textColor = [ink colorWithAlphaComponent:(gTabOn ? 0.58 : 1.0)];
+    gTabLblDoc.textColor = [ink colorWithAlphaComponent:(gTabOn ? 1.0 : 0.58)];
     gTabLblCover.font = [UIFont systemFontOfSize:13.0
                                          weight:(gTabOn ? UIFontWeightRegular : UIFontWeightSemibold)];
     gTabLblDoc.font = [UIFont systemFontOfSize:13.0
@@ -2640,7 +2649,22 @@ static void SDDocLayout(void) {
     gDocBackdrop.frame = bs;
     gDocWash.frame = bs;
     gDocInline.view.frame = bs;
-    gDocJumpBtn.frame = CGRectMake((bs.size.width - 96.0) / 2.0, bs.size.height - 40.0, 96.0, 26.0);
+    /* 上下沿淡出：面板是硬边，贴着边的那一行会被切成半截字，很难看。
+       一行渐变遮罩（纯白 → 透明，只影响绘制）就把它化掉，滚动时不用重算。 */
+    if (!gDocFade) {
+        CAGradientLayer *g = [CAGradientLayer layer];
+        g.colors = @[ (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+                      (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
+                      (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
+                      (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor ];
+        g.locations = @[ @0.0, @0.040, @0.925, @1.0 ];
+        g.startPoint = CGPointMake(0.5, 0.0);
+        g.endPoint = CGPointMake(0.5, 1.0);
+        gDocFade = g;
+    }
+    gDocFade.frame = bs;
+    if (gDocInline.view.layer.mask != gDocFade) gDocInline.view.layer.mask = gDocFade;
+    gDocJumpBtn.frame = CGRectMake((bs.size.width - 96.0) / 2.0, bs.size.height - 52.0, 96.0, 26.0);
     [gDocBox bringSubviewToFront:gDocJumpBtn];
     [gDocInline.view setNeedsLayout];
 }
@@ -2752,6 +2776,7 @@ static void SDTabTick(void) {
         if (shot) {
             gPageShot = shot;
             gPillFill = SDShotColor(shot, 0.0, 0.09);
+            gPillOnLight = (SDLuma(gPillFill) > 0.55);
             gDocOnLight = (SDLuma(SDShotColor(shot, 0.20, 0.45)) > 0.58);
             /* 文稿底衬取「面板这一块」的平均色：纯色、没有封面图案和亮斑，
                和 App 自己的底色同一个色系，盖上去才像页面本来就这样。 */
@@ -2888,6 +2913,20 @@ static void SDCollectViews(UIView *v, NSMutableArray *out, NSInteger *budget) {
     for (UIView *s in v.subviews) SDCollectViews(s, out, budget);
 }
 
+/* 顶栏里的可交互控件（输入框、按钮）。胶囊就压在这一带，
+   如果顶栏中部是能点的控件，胶囊会把它盖掉 —— 这份清单用来判断要不要让位。 */
+static void SDCollectTopCtrls(UIView *v, CGFloat topY, NSMutableArray *out, NSInteger *budget) {
+    if (!v || *budget <= 0 || v.hidden || v.alpha < 0.02) return;
+    *budget -= 1;
+    if ([v isKindOfClass:[UIControl class]]) {
+        CGRect wr = [v convertRect:v.bounds toView:nil];
+        if (wr.size.width >= 12.0 && wr.size.height >= 8.0 && wr.origin.y < topY)
+            [out addObject:@{ @"c" : SDShortCls(NSStringFromClass(v.class)),
+                              @"r" : [NSValue valueWithCGRect:wr] }];
+    }
+    for (UIView *c in v.subviews) SDCollectTopCtrls(c, topY, out, budget);
+}
+
 static void SDShowDump(void) {
     UIViewController *top = SDTopViewController();
     if (!top) return;
@@ -2915,9 +2954,9 @@ static void SDShowDump(void) {
     [s appendFormat:@"geom ok=%d host=%@\npanel=%@\npill=%@\n",
                    (int)g.ok, g.host ? SDShortCls(NSStringFromClass(g.host.class)) : @"(null)",
                    NSStringFromCGRect(g.panel), NSStringFromCGRect(g.pill)];
-    [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d\n",
+    [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d pillLight=%d\n",
                    (unsigned long)gLines.count, gScriptCid ?: @"", gScriptEp ?: @"",
-                   (int)gDocOnLight];
+                   (int)gDocOnLight, (int)gPillOnLight];
     CGRect srect = CGRectZero;
     CGFloat rowTop = -1.0;
     UIView *rv = w.rootViewController.view;
@@ -2934,6 +2973,22 @@ static void SDShowDump(void) {
     /* 找不到 host 时也要 dump：把根视图的无障碍元素和视图清单都摊开，
        这样一次截图就能看清 App 到底暴露了哪些标签、都落在哪。 */
     UIView *root = g.host ?: w.rootViewController.view;
+
+    /* 顶栏可交互控件 —— 胶囊（window 坐标）压到谁就在哪一行标 hit=1 */
+    CGRect pillW0 = CGRectZero;
+    if (g.ok && g.host) pillW0 = [g.host convertRect:g.pill toView:nil];
+    NSMutableArray *ctrls = [NSMutableArray array];
+    NSInteger cb = 5000;
+    SDCollectTopCtrls(root, w.safeAreaInsets.top + 50.0, ctrls, &cb);
+    [s appendFormat:@"---- topctrl (%lu) ----\n", (unsigned long)ctrls.count];
+    for (NSDictionary *d in ctrls) {
+        CGRect r = [d[@"r"] CGRectValue];
+        BOOL hit = !CGRectIsEmpty(pillW0) && CGRectIntersectsRect(r, pillW0);
+        [s appendFormat:@"%@ (%.0f,%.0f,%.0f,%.0f)%@\n", d[@"c"],
+                       r.origin.x, r.origin.y, r.size.width, r.size.height,
+                       hit ? @"  <-- pill" : @""];
+    }
+
     NSArray *els = SDGather(root);
     NSMutableArray *rows = [NSMutableArray array];
     for (NSDictionary *d in els) {
