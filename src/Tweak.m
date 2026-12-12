@@ -2358,10 +2358,11 @@ static SDGeom SDComputeGeom(void) {
         CGFloat RW = rootView.bounds.size.width, RH = rootView.bounds.size.height;
         CGFloat safeTop = rootView.safeAreaInsets.top;
         CGFloat top = safeTop + 46.0;      /* 顶栏底（实测 83 = safe 39 + 44）再让 2pt */
-        CGFloat bottom = rowTop - 6.0;     /* 「集数 · 加入书架」那一行上方 */
-        /* 再压一道硬上界：不管行探测命中与否，绝不越过进度条上方 44pt —— 
-           这一行（集数/加入书架）是 App 自己的控件，盖住一半最难看。 */
-        bottom = MIN(bottom, srect.origin.y - 44.0);
+        /* 底边直接切到进度条上方 8pt：参考稿里 AI文稿 页就是「胶囊 → 整屏文稿 →
+           进度条」，中间那行「第 N/M 集 · 加入书架 · 目录」本来就该被文稿顶掉。
+           之前想保住它，结果只能半盖 —— 文字压在控件上，比盖掉难看得多。
+           进度条是唯一稳定地标（UISlider 实测 481），这样也不受页面滚动影响。 */
+        CGFloat bottom = srect.origin.y - 8.0;
         if (RW >= 200.0 && RH >= 400.0 && bottom - top >= 140.0) {
             /* 胶囊放在「收起」和右侧三个图标之间的空档里。
                这两侧的宽度拿不到标签就只能按比例取，左右各留足余量。 */
