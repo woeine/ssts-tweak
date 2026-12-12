@@ -2229,6 +2229,8 @@ static UIImage *gPageShot = nil;
 static UIColor *gPillFill = nil;
 static BOOL gPillOnLight = NO;      /* 胶囊底色深浅，独立于文稿明暗：两处取色区域不同，不能共用一套字色 */
 static UIColor *gPanelFill = nil;   /* 文稿底衬：面板那一块的平均色（纯色，不带图案） */
+static UIColor *gCtrlFill = nil;    /* 控件区（进度条以下）的底色：文稿底衬向下过渡到它 */
+static CAGradientLayer *gDocGrad = nil;   /* 文稿底衬渐变（顶栏色 → 面板色 → 控件区色） */
 static CGRect gDocLastFrame = {0, 0, 0, 0};
 static CAGradientLayer *gDocFade = nil;   /* 文稿上下渐隐（首末句不再被面板边缘切成半行） */
 
@@ -2293,6 +2295,30 @@ static CGFloat SDLuma(UIColor *c) {
     CGFloat r = 0, g = 0, b = 0, a = 0;
     if (!c || ![c getRed:&r green:&g blue:&b alpha:&a]) return 0.5;
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/* 自检里打印取样色用 */
+static NSString *SDHex(UIColor *c) {
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (!c || ![c getRed:&r green:&g blue:&b alpha:&a]) return @"-";
+    return [NSString stringWithFormat:@"%02X%02X%02X",
+            (int)lround(r * 255.0), (int)lround(g * 255.0), (int)lround(b * 255.0)];
+}
+
+/* t=0 取 a，t=1 取 b。用来算「洗色」后的等效色，不能直接叠半透明层 ——
+   渐变图层里必须是实色，否则过渡段会透出底下的封面。 */
+static UIColor *SDMixColor(UIColor *a, UIColor *b, CGFloat t) {
+    CGFloat r1 = 0, g1 = 0, b1 = 0, a1 = 1, r2 = 0, g2 = 0, b2 = 0, a2 = 1;
+    if (!a) return b;
+    if (!b) return a;
+    [a getRed:&r1 green:&g1 blue:&b1 alpha:&a1];
+    [b getRed:&r2 green:&g2 blue:&b2 alpha:&a2];
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return [UIColor colorWithRed:r1 + (r2 - r1) * t
+                           green:g1 + (g2 - g1) * t
+                            blue:b1 + (b2 - b1) * t
+                           alpha:1.0];
 }
 
 /* ---------------- 无障碍元素收集 ---------------- */
@@ -2696,6 +2722,13 @@ static void SDDocBuildBox(void) {
 
     gDocWash = [[UIView alloc] initWithFrame:CGRectZero];
     gDocWash.userInteractionEnabled = NO;
+    gDocWash.backgroundColor = UIColor.clearColor;
+    /* 底色不再是一整块纯色：从顶栏色 → 面板色 → 控件区色，一路渐变下来，
+       文稿和进度条那一片之间就没有一条硬分界线了。 */
+    gDocGrad = [CAGradientLayer layer];
+    gDocGrad.startPoint = CGPointMake(0.5, 0.0);
+    gDocGrad.endPoint = CGPointMake(0.5, 1.0);
+    [gDocWash.layer addSublayer:gDocGrad];
     [b addSubview:gDocWash];
 
     /* 正文直接复用全屏跟读页那套排字 / 逐帧跟随 / 点句跳转，只是不建它自己的
@@ -2724,6 +2757,32 @@ static void SDDocBuildBox(void) {
     gDocLastFrame = CGRectZero;
 }
 
+/* 把三块取样色拼成一条纵向渐变。纯色块的问题是：文稿区是一种灰、进度条那片是
+   另一种灰（常常是纯黑），两者一碰就是一道硬缝，看起来像贴上去的一张纸。
+   渐变起于顶栏色（面板顶正好压在顶栏底沿）、中间铺面板色，最后 25% 收到控件区色 ——
+   收到头时颜色和下面的 App 底色完全一样，缝就没了。 */
+static void SDDocTint(void) {
+    if (!gDocGrad) return;
+    UIColor *panel = gPanelFill ?: [UIColor colorWithWhite:(gDocOnLight ? 0.97 : 0.07) alpha:1.0];
+    /* 原先那层「洗色」的等效结果：浅底提亮、暗底压暗，保证字始终挑得出来 */
+    UIColor *base = gDocOnLight ? SDMixColor(panel, UIColor.whiteColor, 0.42)
+                                : SDMixColor(panel, UIColor.blackColor, 0.30);
+    UIColor *bar  = gPillFill ?: base;
+    UIColor *ctrl = gCtrlFill ?: base;
+    /* 底部再往控件区那边多收一点，避免缩略图取样带进了滑块/按钮的亮像素 */
+    ctrl = gDocOnLight ? SDMixColor(ctrl, UIColor.whiteColor, 0.10)
+                       : SDMixColor(ctrl, UIColor.blackColor, 0.12);
+    UIColor *mid1 = SDMixColor(base, ctrl, 0.34);
+    UIColor *mid2 = SDMixColor(base, ctrl, 0.72);
+    gDocGrad.colors = @[ (id)bar.CGColor,
+                         (id)base.CGColor,
+                         (id)base.CGColor,
+                         (id)mid1.CGColor,
+                         (id)mid2.CGColor,
+                         (id)ctrl.CGColor ];
+    gDocGrad.locations = @[ @0.0, @0.055, @0.60, @0.78, @0.91, @1.0 ];
+}
+
 static void SDDocLayout(void) {
     if (!gDocBox) return;
     /* 取整：subpixel 差异会让表格每秒重建一次 contentInset，表现出来就是整块字上下抖 */
@@ -2733,6 +2792,8 @@ static void SDDocLayout(void) {
     gDocLastFrame = bs;
     gDocBackdrop.frame = bs;
     gDocWash.frame = bs;
+    gDocGrad.frame = bs;
+    SDDocTint();
     gDocInline.view.frame = bs;
     /* 只做底部淡出：面板顶被胶囊压着，没有硬边暴露；顶部再淡一次反而让首行发灰。
        底部 6% 的高度刚好让「被切到的那半行」化掉，又不至于把整行吃掉。 */
@@ -2768,8 +2829,8 @@ static void SDDocShow(UIView *host, CGRect rect) {
     gDocBackdrop.image = nil;
     gDocBackdrop.backgroundColor =
         gPanelFill ?: [UIColor colorWithWhite:(gDocOnLight ? 0.97 : 0.07) alpha:1.0];
-    gDocWash.backgroundColor = gDocOnLight ? [UIColor colorWithWhite:1.0 alpha:0.42]
-                                           : [UIColor colorWithWhite:0.0 alpha:0.30];
+    /* 渐变层铺在底衬之上（底衬只在渐变色解析失败时露出来当兜底） */
+    SDDocTint();
     SDDocLayout();
     gDocBox.hidden = NO;
 
@@ -2872,6 +2933,10 @@ static void SDTabTick(void) {
                 fy1 = MIN(1.0, CGRectGetMaxY(gGeom.panel) / fh);
             }
             gPanelFill = SDShotColor(shot, fy0, MAX(fy0 + 0.05, fy1));
+            /* 控件区底色取最下面那一条：那里只有背景、没有滑块和按钮的亮像素。
+               文稿底衬最后要收成这个颜色，跟进度条那片接上才没有缝。 */
+            CGFloat cy0 = MIN(0.982, MAX(fy1 + 0.02, 0.93));
+            gCtrlFill = SDShotColor(shot, cy0, MIN(1.0, cy0 + 0.055)) ?: gPanelFill;
             gShotAt = now;
             gShotCid = gScriptCid;
             gStyleDirty = NO;
@@ -3043,6 +3108,9 @@ static void SDShowDump(void) {
                    (unsigned long)gLines.count, gScriptCid ?: @"", gScriptEp ?: @"",
                    (int)gDocOnLight, (int)gPillOnLight, gDocFont];
     [s appendFormat:@"aud fixes=%d why=%@\n", gAudFixes, gAudWhy ?: @"-"];
+    [s appendFormat:@"fill bar=%@ panel=%@ ctrl=%@ grad=%lu\n",
+                   SDHex(gPillFill), SDHex(gPanelFill), SDHex(gCtrlFill),
+                   (unsigned long)gDocGrad.colors.count];
     CGRect srect = CGRectZero;
     CGFloat rowTop = -1.0;
     UIView *rv = w.rootViewController.view;
