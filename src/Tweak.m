@@ -2142,6 +2142,7 @@ static double gShotAt = 0;
 static NSString *gShotCid = nil;
 static UIImage *gPageShot = nil;
 static UIColor *gPillFill = nil;
+static UIColor *gPanelFill = nil;   /* 文稿底衬：面板那一块的平均色（纯色，不带图案） */
 static CGRect gDocLastFrame = {0, 0, 0, 0};
 
 static void SDDocSetTab(BOOL on);
@@ -2653,20 +2654,13 @@ static void SDDocShow(UIView *host, CGRect rect) {
         [host addSubview:gDocBox];
     }
     gDocBox.frame = rect;
-    gDocBackdrop.image = gPageShot;
-    /* 氛围图只取「面板这一块」对应的部分：整页缩略图最上面那条是顶栏（浅色），
-       直接整张拉大会在文稿顶端留出一条亮带，看着就像没盖住、留了个边。 */
-    CGFloat hostH = host.bounds.size.height;
-    if (hostH > 1.0) {
-        gDocBackdrop.layer.contentsRect =
-            CGRectMake(0.0, MAX(0.0, rect.origin.y / hostH), 1.0,
-                       MAX(0.08, rect.size.height / hostH));
-    }
-    /* 氛围图只是底，真正决定能不能看清字的是这层遮罩：
-       暗封面压黑、浅封面压白（配深色字），一路压到文字挑得出来为止。
-       之前只给 6% 太淡，封面上的亮斑会直接顶在字后面。 */
-    gDocWash.backgroundColor = gDocOnLight ? [UIColor colorWithWhite:1.0 alpha:0.74]
-                                           : [UIColor colorWithWhite:0.02 alpha:0.66];
+    /* 底衬用面板区域的平均色（纯色），不再把整页缩略图拉大 ——
+       拉大后封面上的图案和亮斑会顶在字后面，而且顶端会多一条亮边。 */
+    gDocBackdrop.image = nil;
+    gDocBackdrop.backgroundColor =
+        gPanelFill ?: [UIColor colorWithWhite:(gDocOnLight ? 0.97 : 0.07) alpha:1.0];
+    gDocWash.backgroundColor = gDocOnLight ? [UIColor colorWithWhite:1.0 alpha:0.42]
+                                           : [UIColor colorWithWhite:0.0 alpha:0.30];
     SDDocLayout();
     gDocBox.hidden = NO;
 
@@ -2759,6 +2753,15 @@ static void SDTabTick(void) {
             gPageShot = shot;
             gPillFill = SDShotColor(shot, 0.0, 0.09);
             gDocOnLight = (SDLuma(SDShotColor(shot, 0.20, 0.45)) > 0.58);
+            /* 文稿底衬取「面板这一块」的平均色：纯色、没有封面图案和亮斑，
+               和 App 自己的底色同一个色系，盖上去才像页面本来就这样。 */
+            CGFloat fy0 = 0.10, fy1 = 0.70;
+            CGFloat fh = host.bounds.size.height;
+            if (gGeom.ok && fh > 1.0) {
+                fy0 = MAX(0.0, gGeom.panel.origin.y / fh);
+                fy1 = MIN(1.0, CGRectGetMaxY(gGeom.panel) / fh);
+            }
+            gPanelFill = SDShotColor(shot, fy0, MAX(fy0 + 0.05, fy1));
             gShotAt = now;
             gShotCid = gScriptCid;
             gStyleDirty = NO;
