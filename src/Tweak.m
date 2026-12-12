@@ -2576,8 +2576,8 @@ static void SDTabUpdatePillStyle(void) {
                                 : [UIColor colorWithWhite:1.00 alpha:1.0];
     gTabPill.layer.borderColor = [ink colorWithAlphaComponent:(gPillOnLight ? 0.14 : 0.12)].CGColor;
     gTabSel.backgroundColor = [ink colorWithAlphaComponent:(gTabOn ? 0.18 : 0.14)];
-    gTabLblCover.textColor = [ink colorWithAlphaComponent:(gTabOn ? 0.58 : 1.0)];
-    gTabLblDoc.textColor = [ink colorWithAlphaComponent:(gTabOn ? 1.0 : 0.58)];
+    gTabLblCover.textColor = [ink colorWithAlphaComponent:(gTabOn ? 0.62 : 1.0)];
+    gTabLblDoc.textColor = [ink colorWithAlphaComponent:(gTabOn ? 1.0 : 0.62)];
     gTabLblCover.font = [UIFont systemFontOfSize:13.0
                                          weight:(gTabOn ? UIFontWeightRegular : UIFontWeightSemibold)];
     gTabLblDoc.font = [UIFont systemFontOfSize:13.0
@@ -2649,15 +2649,15 @@ static void SDDocLayout(void) {
     gDocBackdrop.frame = bs;
     gDocWash.frame = bs;
     gDocInline.view.frame = bs;
-    /* 上下沿淡出：面板是硬边，贴着边的那一行会被切成半截字，很难看。
-       一行渐变遮罩（纯白 → 透明，只影响绘制）就把它化掉，滚动时不用重算。 */
+    /* 只做底部淡出：面板顶被胶囊压着，没有硬边暴露；顶部再淡一次反而让首行发灰。
+       底部 6% 的高度刚好让「被切到的那半行」化掉，又不至于把整行吃掉。 */
     if (!gDocFade) {
         CAGradientLayer *g = [CAGradientLayer layer];
         g.colors = @[ (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
                       (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
                       (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
                       (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor ];
-        g.locations = @[ @0.0, @0.040, @0.925, @1.0 ];
+        g.locations = @[ @0.0, @0.0, @0.940, @1.0 ];
         g.startPoint = CGPointMake(0.5, 0.0);
         g.endPoint = CGPointMake(0.5, 1.0);
         gDocFade = g;
@@ -2954,9 +2954,9 @@ static void SDShowDump(void) {
     [s appendFormat:@"geom ok=%d host=%@\npanel=%@\npill=%@\n",
                    (int)g.ok, g.host ? SDShortCls(NSStringFromClass(g.host.class)) : @"(null)",
                    NSStringFromCGRect(g.panel), NSStringFromCGRect(g.pill)];
-    [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d pillLight=%d\n",
+    [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d pillLight=%d font=%.1f\n",
                    (unsigned long)gLines.count, gScriptCid ?: @"", gScriptEp ?: @"",
-                   (int)gDocOnLight, (int)gPillOnLight];
+                   (int)gDocOnLight, (int)gPillOnLight, gDocFont];
     CGRect srect = CGRectZero;
     CGFloat rowTop = -1.0;
     UIView *rv = w.rootViewController.view;
