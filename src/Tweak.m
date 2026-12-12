@@ -2252,7 +2252,7 @@ static NSArray *SDGather(UIView *root) {
     NSMutableArray *out = [NSMutableArray array];
     if (!root) return out;
     NSInteger budget = 8000;
-    SDGatherNode(root, &out, &budget);
+    SDGatherNode(root, out, &budget);
     return out;
 }
 
