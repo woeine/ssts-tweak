@@ -2665,8 +2665,8 @@ static void SDDocShow(UIView *host, CGRect rect) {
     /* 氛围图只是底，真正决定能不能看清字的是这层遮罩：
        暗封面压黑、浅封面压白（配深色字），一路压到文字挑得出来为止。
        之前只给 6% 太淡，封面上的亮斑会直接顶在字后面。 */
-    gDocWash.backgroundColor = gDocOnLight ? [UIColor colorWithWhite:1.0 alpha:0.62]
-                                           : [UIColor colorWithWhite:0.02 alpha:0.55];
+    gDocWash.backgroundColor = gDocOnLight ? [UIColor colorWithWhite:1.0 alpha:0.74]
+                                           : [UIColor colorWithWhite:0.02 alpha:0.66];
     SDDocLayout();
     gDocBox.hidden = NO;
 
