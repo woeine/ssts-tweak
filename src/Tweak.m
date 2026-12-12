@@ -2262,12 +2262,98 @@ static BOOL SDHas(NSString *lab, NSString *key) {
 
 /* ---------------- 找播放页 + 算几何 ---------------- */
 
+/* 进度条是播放页最稳的地标：SwiftUI 把它落成真的 UISlider（实测
+   (4,481,312,34)），紧贴它上方那一行就是「第 N / M 集 · 加入书架」，
+   再往上才是封面。这些文字是宿主自绘的，视图树里没有对应 UIView，
+   无障碍树在 iOS 27 上又是空的（dump 实测 0 条），所以只能按结构找。 */
+static BOOL SDFindSeekRow(UIView *host, CGRect *sliderRect, CGFloat *rowTop) {
+    if (!host) return NO;
+    UIWindow *win = host.window;
+    CGFloat hostW = host.bounds.size.width;
+    if (hostW < 200.0) return NO;
+
+    UISlider *best = nil;
+    CGRect bestR = CGRectZero;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:host];
+    NSInteger budget = 6000;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v || v.hidden || v.alpha < 0.02) continue;
+        if ([v isKindOfClass:[UISlider class]]) {
+            CGRect wr = [v convertRect:v.bounds toView:nil];
+            CGRect r = win ? [host convertRect:wr fromView:win] : wr;
+            if (r.size.width >= hostW * 0.5 && r.size.height > 4.0 && r.size.height <= 80.0) {
+                /* 页面里可能有多个（音量 / 倍速），取最靠下的那条 */
+                if (!best || r.origin.y > bestR.origin.y) {
+                    best = (UISlider *)v;
+                    bestR = r;
+                }
+            }
+        }
+        NSArray *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--)
+            [stack addObject:subs[(NSUInteger)i]];
+    }
+    if (!best) return NO;
+    *sliderRect = bestR;
+
+    /* 紧贴进度条上方、横向占大半屏、高度像「一行」的那一层 */
+    CGFloat row = -1.0;
+    stack = [NSMutableArray arrayWithObject:host];
+    budget = 6000;
+    while (stack.count > 0 && budget-- > 0) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (!v || v.hidden || v.alpha < 0.02) continue;
+        CGRect wr = [v convertRect:v.bounds toView:nil];
+        CGRect r = win ? [host convertRect:wr fromView:win] : wr;
+        CGFloat near = bestR.origin.y - CGRectGetMaxY(r);
+        if (r.size.width >= hostW * 0.55 && r.size.height > 8.0 && r.size.height <= 64.0 &&
+            near > -2.0 && near < 26.0) {
+            if (row < 0.0 || r.origin.y < row) row = r.origin.y;
+        }
+        NSArray *subs = v.subviews;
+        for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--)
+            [stack addObject:subs[(NSUInteger)i]];
+    }
+    if (row < 0.0) row = bestR.origin.y - 41.0;   /* 实测：进度条上方 ~41pt 就是那一行 */
+    *rowTop = row;
+    return YES;
+}
+
 static SDGeom SDComputeGeom(void) {
     SDGeom g;
     memset(&g, 0, sizeof(g));
     UIWindow *w = SDAppWindow();
     if (!w) return g;
+    UIView *rootView = w.rootViewController.view;
+    if (!rootView || rootView.window != w) return g;
 
+    /* ---- 一、按结构算：进度条 + 它上面那一行（这台机器的实际路径） ---- */
+    CGRect srect = CGRectZero;
+    CGFloat rowTop = -1.0;
+    if (SDFindSeekRow(rootView, &srect, &rowTop)) {
+        CGFloat RW = rootView.bounds.size.width, RH = rootView.bounds.size.height;
+        CGFloat safeTop = rootView.safeAreaInsets.top;
+        CGFloat top = safeTop + 46.0;      /* 顶栏底（实测 83 = safe 39 + 44）再让 2pt */
+        CGFloat bottom = rowTop - 8.0;     /* 「集数 · 加入书架」那一行上方 */
+        if (RW >= 200.0 && RH >= 400.0 && bottom - top >= 140.0) {
+            /* 胶囊放在「收起」和右侧三个图标之间的空档里。
+               这两侧的宽度拿不到标签就只能按比例取，左右各留足余量。 */
+            CGFloat gapL = RW * 0.21, gapR = RW * 0.75;
+            CGFloat pillW = MIN(164.0, MAX(120.0, gapR - gapL - 8.0));
+            CGFloat cx = (gapL + gapR) / 2.0;
+            g.ok = YES;
+            g.host = rootView;
+            g.panel = CGRectMake(0.0, top, RW, bottom - top);
+            g.pill = CGRectMake(MAX(gapL, MIN(gapR - pillW, cx - pillW / 2.0)),
+                                safeTop + 6.0, pillW, 32.0);
+            return g;
+        }
+    }
+
+    /* ---- 二、退回无障碍标签（现在的 iOS 拿不到，留着以防系统以后放开） ---- */
     /* 从根控制器一路往下，找第一个「视图树里带播放页标签」的控制器 */
     NSMutableArray *chain = [NSMutableArray array];
     UIViewController *vc = w.rootViewController;
@@ -2779,6 +2865,13 @@ static void SDShowDump(void) {
     [s appendFormat:@"lines=%lu cid=%@ ep=%@ light=%d\n",
                    (unsigned long)gLines.count, gScriptCid ?: @"", gScriptEp ?: @"",
                    (int)gDocOnLight];
+    CGRect srect = CGRectZero;
+    CGFloat rowTop = -1.0;
+    UIView *rv = w.rootViewController.view;
+    if (rv && SDFindSeekRow(rv, &srect, &rowTop))
+        [s appendFormat:@"seek=%@ rowTop=%.0f\n", NSStringFromCGRect(srect), rowTop];
+    else
+        [s appendString:@"seek=(none)\n"];
     UIViewController *vc = w.rootViewController;
     while (vc) {
         [s appendFormat:@"vc: %@\n", SDShortCls(NSStringFromClass(vc.class))];
