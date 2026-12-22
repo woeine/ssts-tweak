@@ -47,9 +47,9 @@ jobs:
           cat > build/layout_check.swift <<'EOF'
           import Foundation
           struct Seg {
-              var id: Int32
-              var startMs: Int32
-              var endMs: Int32
+              var id: Int
+              var startMs: Int
+              var endMs: Int
               var text: String
           }
           struct EP {
@@ -69,8 +69,8 @@ jobs:
           print("seg.id=\(MemoryLayout<Seg>.offset(of: \Seg.id) ?? -1) start=\(MemoryLayout<Seg>.offset(of: \Seg.startMs) ?? -1) end=\(MemoryLayout<Seg>.offset(of: \Seg.endMs) ?? -1) text=\(MemoryLayout<Seg>.offset(of: \Seg.text) ?? -1)")
           print("ep.createdAt=\(MemoryLayout<EP>.offset(of: \EP.createdAt) ?? -1) segs=\(MemoryLayout<EP>.offset(of: \EP.segments) ?? -1)")
           if MemoryLayout<EP>.size != 128 { print("BAD EP size"); exit(2) }
-          if MemoryLayout<Seg>.size != 32 { print("BAD Seg size"); exit(3) }
-          if MemoryLayout<Seg>.offset(of: \Seg.text) != 16 { print("BAD Seg text offset"); exit(4) }
+          if MemoryLayout<Seg>.size != 40 { print("BAD Seg size"); exit(3) }
+          if MemoryLayout<Seg>.offset(of: \Seg.text) != 24 { print("BAD Seg text offset"); exit(4) }
           print("layout ok")
           EOF
           xcrun swiftc -O -o build/layout_check build/layout_check.swift

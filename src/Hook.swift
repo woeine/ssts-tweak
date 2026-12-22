@@ -15,10 +15,12 @@ import Foundation
 // ---- 与宿主 App 内存布局一致的结构体镜像 -----------------------------------
 // TranscriptSegment: Int32 id + Int32 startMs + Int32 endMs + String text
 //   对齐 8：0,4,8,(pad 12..16),16..32 => size 32 stride 32
+// ！！！字段类型是 Int（Int64）：宿主 TranscriptSegment 的 id/startMs/endMs 在
+// Swift 元数据里是 `Si`（Swift.Int），struct 布局 8+8+8+16 = 40 字节。
 public struct Seg {
-    public var id: Int32
-    public var startMs: Int32
-    public var endMs: Int32
+    public var id: Int
+    public var startMs: Int
+    public var endMs: Int
     public var text: String
 }
 
@@ -248,9 +250,9 @@ private final class PluginBridge {
                 let le = durMs > st ? durMs : st + 15000
                 en = le > st ? le : st + 15000
             }
-            let st32 = Int32(max(0, min(st, 2_000_000_000)))
-            let en32 = Int32(max(0, min(en, 2_000_000_000)))
-            segs.append(Seg(id: Int32(i), startMs: st32, endMs: en32, text: d.lines[i].x))
+            let st64 = Int(max(0, min(st, 2_000_000_000)))
+            let en64 = Int(max(0, min(en, 2_000_000_000)))
+            segs.append(Seg(id: i, startMs: st64, endMs: en64, text: d.lines[i].x))
         }
         return EP(sourceId: sourceId,
                   bookUrl: bookUrl,
@@ -259,7 +261,7 @@ private final class PluginBridge {
                   episodeTitle: epName,
                   locale: "zh-CN",
                   engine: "plugin",
-                  createdAt: d.mtime,
+                  createdAt: d.mtime - 978_307_200.0,
                   segments: segs)
     }
 
@@ -405,8 +407,17 @@ public func ssts61Hook(_ a: String, _ b: String, _ c: String, _ selfVal: UInt64)
 private final class ProPatcher {
     private static var base: UInt64 = 0
     private static var active = false
-    private static var valueOffset: UInt64 = 0x10   // Published<Value>.Storage.value
     private static var ready = false
+    private static var valueOff: UInt64 = 0
+    private static var inlineMode = false
+    private static var dumped = false
+    private static var noSlotLogged = false
+    private static var lastObj: UInt64 = 0
+    private static var lastStPro: UInt64 = 0
+    private static var lastStFree: UInt64 = 0
+    private static var stableTicks = 0
+
+    private static func hex(_ v: UInt64) -> String { String(v, radix: 16) }
 
     static func start(_ mainBase: UInt64) {
         base = mainBase
@@ -416,66 +427,139 @@ private final class ProPatcher {
         }
     }
 
+    @inline(__always)
+    private static func isHeapPtr(_ v: UInt64) -> Bool {
+        return v >= 0x1_0000_0000 && v < 0x0000_0100_0000_0000 && (v & 7) == 0
+    }
+
+    private static func words(_ p: UInt64, _ n: Int) -> String {
+        var out: [String] = []
+        for i in 0..<n { out.append(hex(readU64(p + UInt64(i) * 8))) }
+        return out.joined(separator: ",")
+    }
+
+    // 维持/写入实际字段
+    private static func force(obj: UInt64, offPro: UInt64, offFree: UInt64, stPro: UInt64, stFree: UInt64, quiet: Bool) -> Bool {
+        if inlineMode {
+            let pb = readU8(obj + offPro)
+            if pb != 1 { writeU8(obj + offPro, 1) }
+            let fv = readU64(obj + offFree)
+            if fv < 9999 { writeU64(obj + offFree, 9999) }
+            if !quiet { log("pro inline: isPro \(pb)->1 freeRemaining \(fv)->9999") }
+            return readU8(obj + offPro) == 1 && readU64(obj + offFree) == 9999
+        }
+        guard valueOff != 0 else { return false }
+        let pb = readU8(stPro + valueOff)
+        if pb != 1 { writeU8(stPro + valueOff, 1) }
+        let fv = readU64(stFree + valueOff)
+        if fv < 9999 { writeU64(stFree + valueOff, 9999) }
+        if !quiet { log("pro force: valueOff=\(hex(valueOff)) isPro \(pb)->1 freeRemaining \(fv)->9999") }
+        return readU8(stPro + valueOff) == 1 && readU64(stFree + valueOff) == 9999
+    }
+
     private static func tick() {
         defer {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) { tick() }
         }
         guard active else { return }
-        if !ready {
-            _ = tryPatch()
-            return
-        }
-        // 防止 App 的许可刷新把值改回 false
         let obj = readU64(base + kProSharedGlobal)
-        if obj != 0 {
-            let offPro = readU64(base + kIsProOffsetGlobal)
-            let st = readU64(obj + offPro)
-            if st != 0 {
-                let b = readU8(st + valueOffset)
-                if b != 1 {
-                    writeU8(st + valueOffset, 1)
-                    log("isPro re-forced (was \(b))")
-                }
-            }
-        }
-    }
-
-    private static func tryPatch() -> Bool {
-        guard active else { return false }
-        let obj = readU64(base + kProSharedGlobal)
-        if obj == 0 { return false } // shared 还没初始化，下个 tick 再看
+        guard isHeapPtr(obj) else { return }
         let offPro = readU64(base + kIsProOffsetGlobal)
         let offFree = readU64(base + kFreeRemainOffsetGlobal)
-        if offPro == 0 || offFree == 0 || offPro > 0x1000 || offFree > 0x1000 {
-            log("unexpected field offsets pro=\(offPro) free=\(offFree)")
-            return false
-        }
+        guard offPro >= 8, offPro <= 0x800, offFree >= 8, offFree <= 0x800 else { return }
         let stPro = readU64(obj + offPro)
         let stFree = readU64(obj + offFree)
-        if stPro == 0 || stFree == 0 {
-            log("storage nil pro=\(stPro) free=\(stFree)")
-            return false
+        let objChanged = (obj != lastObj)
+
+        if ready && !objChanged {
+            // 已有成功模式：维持
+            if inlineMode {
+                let pb = readU8(obj + offPro)
+                let fv = readU64(obj + offFree)
+                if pb != 1 || fv < 9999 {
+                    _ = force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: false)
+                }
+                return
+            }
+            if isHeapPtr(stPro) && isHeapPtr(stFree) {
+                if stPro != lastStPro || stFree != lastStFree {
+                    lastStPro = stPro; lastStFree = stFree
+                }
+                if readU8(stPro + valueOff) != 1 || readU64(stFree + valueOff) < 9999 {
+                    _ = force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: false)
+                }
+                return
+            }
+            ready = false // storage 被换掉了，重新探测
+            valueOff = 0; inlineMode = false; stableTicks = 0
         }
-        // 校验 value 在 Storage 内的偏移：Published<Value>.Storage 头 16B，
-        // freeRemaining 初始为 3（0...1000 的整数）。不符合就不写，避免写坏内存。
-        let v10 = readU64(stFree + 0x10)
-        if v10 > 1000 {
-            log("freeRemaining not at +0x10 (got \(v10)); skip to avoid corruption")
-            return false
+
+        let ptrMode = isHeapPtr(stPro) && isHeapPtr(stFree)
+        let smallMode = stPro <= 1 && stFree <= 1000
+        guard ptrMode || smallMode else {
+            stableTicks = 0
+            lastObj = 0
+            return
         }
-        let vOff: UInt64 = 0x10
-        valueOffset = vOff
-        let proByte = readU8(stPro + vOff)
-        if proByte > 1 {
-            log("isPro byte looks wrong: \(proByte) at +\(vOff), skip")
-            return false
+        if obj == lastObj && stPro == lastStPro && stFree == lastStFree {
+            stableTicks += 1
+        } else {
+            lastObj = obj; lastStPro = stPro; lastStFree = stFree; stableTicks = 0
+            return
         }
-        writeU8(stPro + vOff, 1)
-        let freeBefore = readU64(stFree + vOff)
-        writeU64(stFree + vOff, 9999)
-        ready = true
-        log("pro patched: valueOffset=\(vOff) isPro \(proByte)->1 freeRemaining \(freeBefore)->9999")
-        return true
+        if stableTicks < 2 { return } // 连续 3 次 tick 稳定（约 1.2s）
+
+        if ptrMode {
+            if !dumped {
+                dumped = true
+                log("probe obj=\(hex(obj)) offPro=\(hex(offPro)) offFree=\(hex(offFree)) stPro=\(hex(stPro)) stFree=\(hex(stFree))")
+                log("probe proWords=\(words(stPro, 6)) freeWords=\(words(stFree, 6))")
+            }
+            var cand: UInt64 = 0
+            var candVal: UInt64 = 0
+            var candPro: UInt8 = 0
+            for v in [UInt64(0x18), 0x20, 0x10, 0x28, 0x30, 0x38] {
+                let fv = readU64(stFree + v)
+                let pb = readU8(stPro + v)
+                if fv <= 1000 && pb <= 1 {
+                    cand = v; candVal = fv; candPro = pb; break
+                }
+            }
+            if cand == 0 {
+                if !noSlotLogged {
+                    noSlotLogged = true
+                    log("pro value slot not found proWords=\(words(stPro, 6)) freeWords=\(words(stFree, 6))")
+                }
+                stableTicks = 0
+                return
+            }
+            valueOff = cand
+            inlineMode = false
+            if force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: true) {
+                ready = true
+                lastStPro = stPro; lastStFree = stFree
+                log("pro patched valueOff=\(hex(cand)) offPro=\(hex(offPro)) offFree=\(hex(offFree)) isPro 0->1 (was \(candPro)) freeRemaining \(candVal)->9999")
+            } else {
+                valueOff = 0
+                log("pro patch verify failed valueOff=\(hex(cand))")
+            }
+            return
+        }
+
+        // 内联布局（Published 直接内联 value）：obj+offPro=0/1, obj+offFree=剩余次数
+        if !dumped {
+            dumped = true
+            log("probe-inline obj=\(hex(obj)) offPro=\(hex(offPro)) offFree=\(hex(offFree)) stPro=\(stPro) stFree=\(stFree)")
+        }
+        inlineMode = true
+        valueOff = 0
+        if force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: true) {
+            ready = true
+            log("pro patched inline offPro=\(hex(offPro)) offFree=\(hex(offFree))")
+        } else {
+            inlineMode = false
+            log("pro inline verify failed")
+        }
     }
 }
 
