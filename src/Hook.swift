@@ -52,8 +52,9 @@ func cHookAddr() -> UnsafeMutableRawPointer
 @_silgen_name("ssts61_main_slide")
 func cMainSlide() -> UInt64
 
-// ---- 常量（基于 0x100000000 的静态 VA）--------------------------------------
-private let kMainBase: UInt64 = 0x1000_0000
+// ---- 常量（主二进制未滑动时的静态 VA）----------------------------------------
+// 注：cMainSlide() 返回 slide = _dyld_get_image_header(0) - 0x100000000，
+//     运行时地址 = 静态 VA + slide，故下面一律直接 base + VA。
 private let kOrigAfterPrologue: UInt64 = 0x1001_19f9c // 0x100119f90 + 12
 private let kSlotVA: UInt64 = 0x1032_6bf00       // __common 尾部空闲槽
 private let kIsProOffsetGlobal: UInt64 = 0x1021_766d0
@@ -403,11 +404,13 @@ public func ssts61Hook(_ a: String, _ b: String, _ c: String, _ selfVal: UInt64)
 // ---- Pro 解锁（运行时改写 @Published 存储） ---------------------------------
 private final class ProPatcher {
     private static var base: UInt64 = 0
+    private static var active = false
     private static var valueOffset: UInt64 = 0x10   // Published<Value>.Storage.value
     private static var ready = false
 
     static func start(_ mainBase: UInt64) {
         base = mainBase
+        active = true
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
             tick()
         }
@@ -417,15 +420,15 @@ private final class ProPatcher {
         defer {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) { tick() }
         }
-        guard base != 0 else { return }
+        guard active else { return }
         if !ready {
             _ = tryPatch()
             return
         }
         // 防止 App 的许可刷新把值改回 false
-        let obj = readU64(base + (kProSharedGlobal - kMainBase))
+        let obj = readU64(base + kProSharedGlobal)
         if obj != 0 {
-            let offPro = readU64(base + (kIsProOffsetGlobal - kMainBase))
+            let offPro = readU64(base + kIsProOffsetGlobal)
             let st = readU64(obj + offPro)
             if st != 0 {
                 let b = readU8(st + valueOffset)
@@ -438,11 +441,11 @@ private final class ProPatcher {
     }
 
     private static func tryPatch() -> Bool {
-        guard base != 0 else { return false }
-        let obj = readU64(base + (kProSharedGlobal - kMainBase))
+        guard active else { return false }
+        let obj = readU64(base + kProSharedGlobal)
         if obj == 0 { return false } // shared 还没初始化，下个 tick 再看
-        let offPro = readU64(base + (kIsProOffsetGlobal - kMainBase))
-        let offFree = readU64(base + (kFreeRemainOffsetGlobal - kMainBase))
+        let offPro = readU64(base + kIsProOffsetGlobal)
+        let offFree = readU64(base + kFreeRemainOffsetGlobal)
         if offPro == 0 || offFree == 0 || offPro > 0x1000 || offFree > 0x1000 {
             log("unexpected field offsets pro=\(offPro) free=\(offFree)")
             return false
@@ -519,9 +522,10 @@ private func ensureModelFiles() {
 @_cdecl("ssts61_boot")
 public func ssts61Boot() {
     let base = slideBase()
+    log("boot slide=\(String(base, radix: 16)) slot=\(String(base + kSlotVA, radix: 16)) orig=\(String(base + kOrigAfterPrologue, radix: 16))")
     // 让 App 的 __TEXT 里被补丁过的函数入口跳到我们的 hook
-    cSetSlot(UnsafeMutableRawPointer(bitPattern: UInt(base + (kSlotVA - kMainBase)))!, cHookAddr())
-    cSetOrig(UnsafeMutableRawPointer(bitPattern: UInt(base + (kOrigAfterPrologue - kMainBase)))!)
+    cSetSlot(UnsafeMutableRawPointer(bitPattern: UInt(base + kSlotVA))!, cHookAddr())
+    cSetOrig(UnsafeMutableRawPointer(bitPattern: UInt(base + kOrigAfterPrologue))!)
     log("boot base=\(String(base, radix: 16)) EP=\(MemoryLayout<EP>.size) Seg=\(MemoryLayout<Seg>.size) EPopt=\(MemoryLayout<EP?>.size)")
 
     // 模型拷贝、插件稿后台扫描都放到后台线程，避免阻塞启动
