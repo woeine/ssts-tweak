@@ -45,6 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           cat > build/layout_check.swift <<'EOF'
+          import Foundation
           struct Seg {
               var id: Int32
               var startMs: Int32
