@@ -135,7 +135,8 @@ def patch_binary(path, verify_only=False):
         o = mo.va2off(va)
         ob = old.encode("utf-8")
         nb = new.encode("utf-8")
-        data[o:o + len(ob) + 1] = nb + b"\0" * (len(ob) + 1 - len(nb))
+        # Swift 常量字符串带显式长度，改短时不能补 NUL（会显示成 �），补空格
+        data[o:o + len(ob) + 1] = nb + b" " * (len(ob) - len(nb)) + b"\0"
         print("[patch61] string %#x: %s -> %s  (%s)" % (va, old, new, desc))
     with open(path, "wb") as f:
         f.write(data)

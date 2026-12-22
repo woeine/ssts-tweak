@@ -54,6 +54,15 @@ func cHookAddr() -> UnsafeMutableRawPointer
 @_silgen_name("ssts61_main_slide")
 func cMainSlide() -> UInt64
 
+@_silgen_name("ssts61_get_keypath")
+func cGetKeypath(_ stub: UnsafeMutableRawPointer, _ pattern: UnsafeRawPointer) -> UnsafeMutableRawPointer?
+
+@_silgen_name("ssts61_call_get")
+func cCallGet(_ fn: UnsafeRawPointer, _ selfObj: UInt64, _ kp1: UInt64, _ kp2: UInt64, _ out: UnsafeMutableRawPointer)
+
+@_silgen_name("ssts61_call_set")
+func cCallSet(_ fn: UnsafeRawPointer, _ val: UnsafeMutableRawPointer, _ selfObj: UInt64, _ kp1: UInt64, _ kp2: UInt64)
+
 // ---- 常量（主二进制未滑动时的静态 VA）----------------------------------------
 // 注：cMainSlide() 返回 slide = _dyld_get_image_header(0) - 0x100000000，
 //     运行时地址 = 静态 VA + slide，故下面一律直接 base + VA。
@@ -404,161 +413,82 @@ public func ssts61Hook(_ a: String, _ b: String, _ c: String, _ selfVal: UInt64)
 }
 
 // ---- Pro 解锁（运行时改写 @Published 存储） ---------------------------------
-private final class ProPatcher {
+// Pro 解锁：不再直接改写 @Published 包装器的内存（6.1 的 Combined Published 布局不同，
+// 之前按 obj+off 写 1/9999 把 Published 存储指针写坏，导致所有观察 ProLicenseManager
+// 的界面在 Combine Published getter 里崩溃）。改为通过宿主自己的 KeyPath 调用 Combine
+// 的静态下标 setter（_enclosingInstance:wrapped:storage:），由 Combine 正常更新状态。
+private final class ProBridge {
     private static var base: UInt64 = 0
-    private static var active = false
     private static var ready = false
-    private static var valueOff: UInt64 = 0
-    private static var inlineMode = false
-    private static var dumped = false
-    private static var noSlotLogged = false
-    private static var lastObj: UInt64 = 0
-    private static var lastStPro: UInt64 = 0
-    private static var lastStFree: UInt64 = 0
-    private static var stableTicks = 0
+    private static var kpWrapped: UInt64 = 0
+    private static var kpStorage: UInt64 = 0
+    private static var fnGet: UInt64 = 0
+    private static var fnSet: UInt64 = 0
+    private static var lastLogged = -1
 
     private static func hex(_ v: UInt64) -> String { String(v, radix: 16) }
 
     static func start(_ mainBase: UInt64) {
         base = mainBase
-        active = true
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) {
-            tick()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { setup() }
+    }
+
+    private static func setup() {
+        // 宿主读 isPro 时创建的 KeyPath 图案（静态地址）
+        let stubGetKeyPath = base + 0x1b5f264
+        let patWrapped = base + 0x1b6e668
+        let patStorage = base + 0x1b6e690
+        fnGet = base + 0x1b5aa64      // Combine Published._enclosingInstance getter
+        fnSet = base + 0x1b5aa70      // Combine Published._enclosingInstance setter
+        guard let p1 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
+                                   UnsafeRawPointer(bitPattern: UInt(patWrapped))!),
+              let p2 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
+                                   UnsafeRawPointer(bitPattern: UInt(patStorage))!) else {
+            log("pro keypath create failed")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { setup() }
+            return
         }
+        kpWrapped = UInt64(UInt(bitPattern: p1))
+        kpStorage = UInt64(UInt(bitPattern: p2))
+        ready = true
+        log("pro keypath ok wrapped=\(hex(kpWrapped)) storage=\(hex(kpStorage))")
+        tick()
     }
 
-    @inline(__always)
-    private static func isHeapPtr(_ v: UInt64) -> Bool {
-        return v >= 0x1_0000_0000 && v < 0x0000_0100_0000_0000 && (v & 7) == 0
-    }
-
-    private static func words(_ p: UInt64, _ n: Int) -> String {
-        var out: [String] = []
-        for i in 0..<n { out.append(hex(readU64(p + UInt64(i) * 8))) }
-        return out.joined(separator: ",")
-    }
-
-    // 维持/写入实际字段
-    private static func force(obj: UInt64, offPro: UInt64, offFree: UInt64, stPro: UInt64, stFree: UInt64, quiet: Bool) -> Bool {
-        if inlineMode {
-            let pb = readU8(obj + offPro)
-            if pb != 1 { writeU8(obj + offPro, 1) }
-            let fv = readU64(obj + offFree)
-            if fv < 9999 { writeU64(obj + offFree, 9999) }
-            if !quiet { log("pro inline: isPro \(pb)->1 freeRemaining \(fv)->9999") }
-            return readU8(obj + offPro) == 1 && readU64(obj + offFree) == 9999
+    private static func readIsPro(_ obj: UInt64) -> Int {
+        var out: UInt64 = 0
+        withUnsafeMutablePointer(to: &out) { p in
+            cCallGet(UnsafeRawPointer(bitPattern: UInt(fnGet))!, obj, kpWrapped, kpStorage,
+                     UnsafeMutableRawPointer(p))
         }
-        guard valueOff != 0 else { return false }
-        let pb = readU8(stPro + valueOff)
-        if pb != 1 { writeU8(stPro + valueOff, 1) }
-        let fv = readU64(stFree + valueOff)
-        if fv < 9999 { writeU64(stFree + valueOff, 9999) }
-        if !quiet { log("pro force: valueOff=\(hex(valueOff)) isPro \(pb)->1 freeRemaining \(fv)->9999") }
-        return readU8(stPro + valueOff) == 1 && readU64(stFree + valueOff) == 9999
+        return Int(out & 0xff)
+    }
+
+    private static func writeIsPro(_ obj: UInt64, _ value: UInt64) -> Int {
+        var v = value
+        withUnsafeMutablePointer(to: &v) { p in
+            cCallSet(UnsafeRawPointer(bitPattern: UInt(fnSet))!, UnsafeMutableRawPointer(p),
+                     obj, kpWrapped, kpStorage)
+        }
+        return readIsPro(obj)
     }
 
     private static func tick() {
         defer {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) { tick() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { tick() }
         }
-        guard active else { return }
+        guard ready else { return }
         let obj = readU64(base + kProSharedGlobal)
-        guard isHeapPtr(obj) else { return }
-        let offPro = readU64(base + kIsProOffsetGlobal)
-        let offFree = readU64(base + kFreeRemainOffsetGlobal)
-        guard offPro >= 8, offPro <= 0x800, offFree >= 8, offFree <= 0x800 else { return }
-        let stPro = readU64(obj + offPro)
-        let stFree = readU64(obj + offFree)
-        let objChanged = (obj != lastObj)
-
-        if ready && !objChanged {
-            // 已有成功模式：维持
-            if inlineMode {
-                let pb = readU8(obj + offPro)
-                let fv = readU64(obj + offFree)
-                if pb != 1 || fv < 9999 {
-                    _ = force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: false)
-                }
-                return
-            }
-            if isHeapPtr(stPro) && isHeapPtr(stFree) {
-                if stPro != lastStPro || stFree != lastStFree {
-                    lastStPro = stPro; lastStFree = stFree
-                }
-                if readU8(stPro + valueOff) != 1 || readU64(stFree + valueOff) < 9999 {
-                    _ = force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: false)
-                }
-                return
-            }
-            ready = false // storage 被换掉了，重新探测
-            valueOff = 0; inlineMode = false; stableTicks = 0
+        guard obj >= 0x1_0000_0000, (obj & 7) == 0 else { return }
+        let before = readIsPro(obj)
+        var after = before
+        if before != 1 {
+            after = writeIsPro(obj, 1)
+            log("pro combine set: isPro \(before)->\(after) obj=\(hex(obj))")
         }
-
-        let ptrMode = isHeapPtr(stPro) && isHeapPtr(stFree)
-        let smallMode = stPro <= 1 && stFree <= 1000
-        guard ptrMode || smallMode else {
-            stableTicks = 0
-            lastObj = 0
-            return
-        }
-        if obj == lastObj && stPro == lastStPro && stFree == lastStFree {
-            stableTicks += 1
-        } else {
-            lastObj = obj; lastStPro = stPro; lastStFree = stFree; stableTicks = 0
-            return
-        }
-        if stableTicks < 2 { return } // 连续 3 次 tick 稳定（约 1.2s）
-
-        if ptrMode {
-            if !dumped {
-                dumped = true
-                log("probe obj=\(hex(obj)) offPro=\(hex(offPro)) offFree=\(hex(offFree)) stPro=\(hex(stPro)) stFree=\(hex(stFree))")
-                log("probe proWords=\(words(stPro, 6)) freeWords=\(words(stFree, 6))")
-            }
-            var cand: UInt64 = 0
-            var candVal: UInt64 = 0
-            var candPro: UInt8 = 0
-            for v in [UInt64(0x18), 0x20, 0x10, 0x28, 0x30, 0x38] {
-                let fv = readU64(stFree + v)
-                let pb = readU8(stPro + v)
-                if fv <= 1000 && pb <= 1 {
-                    cand = v; candVal = fv; candPro = pb; break
-                }
-            }
-            if cand == 0 {
-                if !noSlotLogged {
-                    noSlotLogged = true
-                    log("pro value slot not found proWords=\(words(stPro, 6)) freeWords=\(words(stFree, 6))")
-                }
-                stableTicks = 0
-                return
-            }
-            valueOff = cand
-            inlineMode = false
-            if force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: true) {
-                ready = true
-                lastStPro = stPro; lastStFree = stFree
-                log("pro patched valueOff=\(hex(cand)) offPro=\(hex(offPro)) offFree=\(hex(offFree)) isPro 0->1 (was \(candPro)) freeRemaining \(candVal)->9999")
-            } else {
-                valueOff = 0
-                log("pro patch verify failed valueOff=\(hex(cand))")
-            }
-            return
-        }
-
-        // 内联布局（Published 直接内联 value）：obj+offPro=0/1, obj+offFree=剩余次数
-        if !dumped {
-            dumped = true
-            log("probe-inline obj=\(hex(obj)) offPro=\(hex(offPro)) offFree=\(hex(offFree)) stPro=\(stPro) stFree=\(stFree)")
-        }
-        inlineMode = true
-        valueOff = 0
-        if force(obj: obj, offPro: offPro, offFree: offFree, stPro: stPro, stFree: stFree, quiet: true) {
-            ready = true
-            log("pro patched inline offPro=\(hex(offPro)) offFree=\(hex(offFree))")
-        } else {
-            inlineMode = false
-            log("pro inline verify failed")
+        if after != lastLogged {
+            lastLogged = after
+            if before == 1 { log("pro combine: isPro=\(before) (already pro)") }
         }
     }
 }
@@ -617,5 +547,5 @@ public func ssts61Boot() {
         ensureModelFiles()
     }
     PluginBridge.start()
-    ProPatcher.start(base)
+    ProBridge.start(base)
 }

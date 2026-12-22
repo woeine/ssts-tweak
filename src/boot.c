@@ -72,3 +72,36 @@ void *ssts61_hook_addr(void) { return (void *)&ssts61_hook_entry; }
 extern void ssts61_boot(void);
 
 __attribute__((constructor)) static void ssts61_ctor(void) { ssts61_boot(); }
+
+/* ---- Pro 解锁桥：通过宿主 KeyPath 调用 Combine Published 静态下标 ---- */
+// 调用 swift_getKeyPath 的导入桩：x0=图案地址，x1=args(0)
+void *ssts61_get_keypath(void *stub, void *pattern) {
+    void *(*fn)(void *, void *) = (void *(*)(void *, void *))stub;
+    return fn(pattern, 0);
+}
+
+// x0=fn, x1=self, x2=kp1, x3=kp2, x4=out（x8 为泛型返回值间接缓冲）
+__attribute__((naked)) void ssts61_call_get(void) {
+    __asm__ volatile(
+        "mov x8, x4\n\t"
+        "mov x9, x0\n\t"
+        "mov x0, x1\n\t"
+        "mov x1, x2\n\t"
+        "mov x2, x3\n\t"
+        "blr x9\n\t"
+        "ret\n\t"
+    );
+}
+
+// x0=fn, x1=&newValue, x2=self, x3=kp1, x4=kp2
+__attribute__((naked)) void ssts61_call_set(void) {
+    __asm__ volatile(
+        "mov x9, x0\n\t"
+        "mov x0, x1\n\t"
+        "mov x1, x2\n\t"
+        "mov x2, x3\n\t"
+        "mov x3, x4\n\t"
+        "blr x9\n\t"
+        "ret\n\t"
+    );
+}
