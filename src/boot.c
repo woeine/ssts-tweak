@@ -1,0 +1,67 @@
+#include <stdint.h>
+#include <stddef.h>
+
+/*
+ * C 侧胶水（iOS 6.1）：
+ *
+ * 宿主被 hook 的函数 0x100119f90 是 TranscriptStore 上的一个方法：
+ *   参数：x0..x5 = 3 个 String（每个 16B → 2 寄存器），x8 = sret 缓冲（EP? 0x80B），
+ *        x20 = swiftself（TranscriptStore self）
+ *   原前 3 条指令：stp d9,d8,[sp,#-0x70]! / stp x28,x27,[sp,#0x10] / stp x26,x25,[sp,#0x20]
+ *
+ * 主二进制里被改为：adrp x16, slot ; ldr x16,[x16] ; br x16
+ * slot 指向 ssts61_hook_entry（本文件）。它把 swiftself 当第 4 个参数（x6）传给
+ * Swift 实现 ssts61_hook_swift（符号 _ssts61_hook_swift）。
+ *
+ * Swift 实现若判定插件稿未命中，则调用 orig_call_with_self（本文件）：
+ *   参数保持 (String a, String b, String c, UInt64 selfVal) 的 Swift 寄存器布局
+ *   （x0..x5 = a/b/c，x6 = selfVal，x8 = sret），我们把 x6 放回 x20（swiftself），
+ *   保存并恢复 Swift 自己的 x20，再经 orig_load_trampoline 重放原 3 条指令后跳到
+ *   原函数 +12（0x100119f9c）。
+ */
+
+void *g_orig_target = 0;
+
+__attribute__((naked)) void orig_load_trampoline(void) {
+    __asm__ volatile(
+        "stp d9, d8, [sp, #-0x70]!\n\t"
+        "stp x28, x27, [sp, #0x10]\n\t"
+        "stp x26, x25, [sp, #0x20]\n\t"
+        "adrp x16, _g_orig_target@PAGE\n\t"
+        "ldr x16, [x16, _g_orig_target@PAGEOFF]\n\t"
+        "br x16\n\t"
+    );
+}
+
+/* slot 直接指向这里：把宿主 swiftself（x20）变为第 4 个参数，x0..x5 / x8 原样透传 */
+__attribute__((naked)) void ssts61_hook_entry(void) {
+    __asm__ volatile(
+        "mov x6, x20\n\t"
+        "b _ssts61_hook_swift\n\t"
+    );
+}
+
+/* Swift 回调原生实现：x0..x5 = 3 Strings, x6 = selfVal, x8 = sret */
+__attribute__((naked)) void orig_call_with_self(void) {
+    __asm__ volatile(
+        "sub sp, sp, #0x20\n\t"
+        "stp x29, x30, [sp, #0x10]\n\t"
+        "str x20, [sp]\n\t"
+        "mov x20, x6\n\t"
+        "bl orig_load_trampoline\n\t"
+        "ldr x20, [sp]\n\t"
+        "ldp x29, x30, [sp, #0x10]\n\t"
+        "add sp, sp, #0x20\n\t"
+        "ret\n\t"
+    );
+}
+
+void ssts61_set_orig(void *p) { g_orig_target = p; }
+void ssts61_set_slot(void *slot, void *fn) { *(void **)slot = fn; }
+
+extern void ssts61_hook_swift(void);   /* Swift 实现（@_silgen_name） */
+void *ssts61_hook_addr(void) { return (void *)&ssts61_hook_entry; }
+
+extern void ssts61_boot(void);
+
+__attribute__((constructor)) static void ssts61_ctor(void) { ssts61_boot(); }

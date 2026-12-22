@@ -1,0 +1,151 @@
+name: Build iOS 6.1 doc dylib
+
+on:
+  push:
+    branches: [ios61]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build dylib (Swift + C)
+        run: |
+          set -o pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p build
+          echo "== boot.c" | tee build.log
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -isysroot "$SDK" \
+            -O2 -c src/boot.c -o build/boot.o 2>&1 | tee -a build.log
+          echo "== Hook.swift" | tee -a build.log
+          set -o pipefail
+          xcrun --sdk iphoneos swiftc -target arm64-apple-ios15.0 -sdk "$SDK" -O -parse-as-library \
+            -emit-library -module-name ssts61 \
+            -Xlinker -install_name -Xlinker @executable_path/Frameworks/libssts61.dylib \
+            -o build/libssts61.dylib src/Hook.swift build/boot.o 2>&1 | tee -a build.log
+          ls -l build/libssts61.dylib
+          lipo -info build/libssts61.dylib
+          nm -gU build/libssts61.dylib | head -40 || true
+
+      - name: Layout self test (macOS arm64)
+        run: |
+          set -euo pipefail
+          cat > build/layout_check.swift <<'EOF'
+          struct Seg {
+              var id: Int32
+              var startMs: Int32
+              var endMs: Int32
+              var text: String
+          }
+          struct EP {
+              var sourceId: String
+              var bookUrl: String
+              var bookTitle: String?
+              var episodeUrl: String
+              var episodeTitle: String
+              var locale: String
+              var engine: String
+              var createdAt: Double
+              var segments: [Seg]
+          }
+          print("EP.size=\(MemoryLayout<EP>.size) stride=\(MemoryLayout<EP>.stride)")
+          print("EPopt.size=\(MemoryLayout<EP?>.size) stride=\(MemoryLayout<EP?>.stride)")
+          print("Seg.size=\(MemoryLayout<Seg>.size) stride=\(MemoryLayout<Seg>.stride)")
+          print("seg.id=\(MemoryLayout<Seg>.offset(of: \Seg.id) ?? -1) start=\(MemoryLayout<Seg>.offset(of: \Seg.startMs) ?? -1) end=\(MemoryLayout<Seg>.offset(of: \Seg.endMs) ?? -1) text=\(MemoryLayout<Seg>.offset(of: \Seg.text) ?? -1)")
+          print("ep.createdAt=\(MemoryLayout<EP>.offset(of: \EP.createdAt) ?? -1) segs=\(MemoryLayout<EP>.offset(of: \EP.segments) ?? -1)")
+          if MemoryLayout<EP>.size != 128 { print("BAD EP size"); exit(2) }
+          if MemoryLayout<Seg>.size != 32 { print("BAD Seg size"); exit(3) }
+          if MemoryLayout<Seg>.offset(of: \Seg.text) != 16 { print("BAD Seg text offset"); exit(4) }
+          print("layout ok")
+          EOF
+          xcrun swiftc -O -o build/layout_check build/layout_check.swift
+          ./build/layout_check | tee -a build.log
+
+      - name: Fetch base IPA (v6.1)
+        run: |
+          set -euo pipefail
+          curl -L --retry 4 --retry-all-errors -o base.ipa \
+            https://github.com/whykang/ssts--Android/releases/download/v6.1/ssts-ios-6.1-unsigned.ipa
+          ls -l base.ipa
+
+      - name: Fetch SenseVoice model
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          for f in model.int8.onnx tokens.txt; do
+            ok=0
+            for base in \
+              "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main" \
+              "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main" \
+              "https://www.modelscope.cn/models/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/master" ; do
+              echo "try $base/$f"
+              if curl -L --retry 3 --retry-all-errors -f -sS -o "models/$f" "$base/$f"; then ok=1; break; fi
+            done
+            if [ "$ok" != "1" ]; then echo "download failed: $f"; exit 1; fi
+          done
+          ls -l models
+          [ "$(stat -f%z models/model.int8.onnx)" = "239233841" ] || { echo "bad model size"; exit 1; }
+          [ "$(stat -f%z models/tokens.txt)" = "315894" ] || { echo "bad tokens size"; exit 1; }
+
+      - name: Build insert_dylib
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/tyilo/insert_dylib
+          clang -o insert_dylib_bin insert_dylib/insert_dylib/main.c
+
+      - name: Patch + package
+        run: |
+          set -euo pipefail
+          python3 src/patch61.py --base-ipa base.ipa --dylib build/libssts61.dylib \
+            --model-dir models --insert-dylib ./insert_dylib_bin --work work \
+            --out-orig out/ssts-6.1-doc-orig.ipa --out-clone out/ssts-6.1-doc-clone.ipa 2>&1 | tee -a build.log
+          ls -lh out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssts-ios61-doc
+          path: |
+            out/ssts-6.1-doc-orig.ipa
+            out/ssts-6.1-doc-clone.ipa
+            build/libssts61.dylib
+
+      - name: Publish to artifacts61 branch
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          for f in out/ssts-6.1-doc-orig.ipa out/ssts-6.1-doc-clone.ipa; do
+            split -b 80m "$f" "dist/$(basename "$f").part-"
+          done
+          cp build/libssts61.dylib dist/
+          cp build.log dist/build.log || true
+          ls -lh dist
+          git config user.name "ssts-bot"
+          git config user.email "ssts-bot@users.noreply.github.com"
+          git checkout --orphan artifacts-tmp
+          git rm -rf --cached . >/dev/null
+          git add -f dist
+          git commit -q -m "ios61 artifacts ${GITHUB_RUN_NUMBER}"
+          git push -f origin artifacts-tmp:artifacts61
+
+      - name: Publish build log
+        if: failure()
+        run: |
+          set -euo pipefail || true
+          git config user.name "ssts-bot"
+          git config user.email "ssts-bot@users.noreply.github.com"
+          git checkout --orphan log-tmp || true
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          git add -f build.log >/dev/null 2>&1 || true
+          git commit -q -m "ios61 log ${GITHUB_RUN_NUMBER}" || true
+          git push -f origin log-tmp:buildlog61 || true
