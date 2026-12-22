@@ -15,25 +15,25 @@ import Foundation
 // ---- 与宿主 App 内存布局一致的结构体镜像 -----------------------------------
 // TranscriptSegment: Int32 id + Int32 startMs + Int32 endMs + String text
 //   对齐 8：0,4,8,(pad 12..16),16..32 => size 32 stride 32
-struct Seg {
-    var id: Int32
-    var startMs: Int32
-    var endMs: Int32
-    var text: String
+public struct Seg {
+    public var id: Int32
+    public var startMs: Int32
+    public var endMs: Int32
+    public var text: String
 }
 
 // EpisodeTranscript: 7 × String(16B) + Double + Array = 0x80 字节
 //   bookTitle 实则 String?（布局同为 16B）
-struct EP {
-    var sourceId: String
-    var bookUrl: String
-    var bookTitle: String?
-    var episodeUrl: String
-    var episodeTitle: String
-    var locale: String
-    var engine: String
-    var createdAt: Double
-    var segments: [Seg]
+public struct EP {
+    public var sourceId: String
+    public var bookUrl: String
+    public var bookTitle: String?
+    public var episodeUrl: String
+    public var episodeTitle: String
+    public var locale: String
+    public var engine: String
+    public var createdAt: Double
+    public var segments: [Seg]
 }
 
 // ---- C 侧符号 --------------------------------------------------------------
