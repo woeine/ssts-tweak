@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stddef.h>
+#include <mach-o/dyld.h>
 
 /*
  * C 侧胶水（iOS 6.1）：
@@ -54,6 +55,12 @@ __attribute__((naked)) void orig_call_with_self(void) {
         "add sp, sp, #0x20\n\t"
         "ret\n\t"
     );
+}
+
+/* 主程序 slide：dylib 的 Swift 侧经此获取镜像基址（避免 @_silgen_name 处理 dyld 符号） */
+uint64_t ssts61_main_slide(void) {
+    const struct mach_header *h = dyld_get_image_header(0);
+    return (uint64_t)(uintptr_t)h - 0x100000000ULL;
 }
 
 void ssts61_set_orig(void *p) { g_orig_target = p; }

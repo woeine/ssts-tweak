@@ -49,8 +49,8 @@ func cSetSlot(_ slot: UnsafeMutableRawPointer, _ fn: UnsafeMutableRawPointer)
 @_silgen_name("ssts61_hook_addr")
 func cHookAddr() -> UnsafeMutableRawPointer
 
-@_silgen_name("_dyld_get_image_header")
-func cDyldImageHeader(_ index: UInt32) -> UnsafeMutableRawPointer?
+@_silgen_name("ssts61_main_slide")
+func cMainSlide() -> UInt64
 
 // ---- 常量（基于 0x100000000 的静态 VA）--------------------------------------
 private let kMainBase: UInt64 = 0x1000_0000
@@ -102,9 +102,7 @@ private func writeU8(_ va: UInt64, _ v: UInt8) {
 }
 
 private func slideBase() -> UInt64 {
-    guard let hdr = cDyldImageHeader(0) else { return kMainBase }
-    let actual = UInt64(UInt(bitPattern: hdr))
-    return actual &- kMainBase
+    return cMainSlide()
 }
 
 // ---- 插件稿桥接 -------------------------------------------------------------
@@ -455,23 +453,14 @@ private final class ProPatcher {
             log("storage nil pro=\(stPro) free=\(stFree)")
             return false
         }
-        // 校验 value 在 Storage 内的偏移：freeRemaining 初始为 3（0...1000 的整数）
-        var vOff: UInt64 = 0
+        // 校验 value 在 Storage 内的偏移：Published<Value>.Storage 头 16B，
+        // freeRemaining 初始为 3（0...1000 的整数）。不符合就不写，避免写坏内存。
         let v10 = readU64(stFree + 0x10)
-        if v10 <= 1000 {
-            vOff = 0x10
-        } else {
-            var o: UInt64 = 0x18
-            while o < 0x60 {
-                let v = readU64(stFree + o)
-                if v <= 1000 { vOff = o; break }
-                o += 8
-            }
-        }
-        if vOff == 0 {
-            log("cannot locate Published value offset")
+        if v10 > 1000 {
+            log("freeRemaining not at +0x10 (got \(v10)); skip to avoid corruption")
             return false
         }
+        let vOff: UInt64 = 0x10
         valueOffset = vOff
         let proByte = readU8(stPro + vOff)
         if proByte > 1 {

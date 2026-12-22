@@ -33,6 +33,14 @@ PATCHES = [
     (0x1000DFF90, 0x54000281, 0xD503201F, "许可校验比较 b.ne -> nop（恒走成功，不扣免费次数）"),
 ]
 
+# 纯 UI 文案替换（去除 Pro 标识；新串须不超原串长度）
+STRING_PATCHES = [
+    (0x101D021A0, "随身听书 Pro 已激活", "全部功能已解锁", "Pro 标识: 已激活卡片标题"),
+    (0x101D02320, "随身听书 Pro", "随身听书", "Pro 标识: 未激活卡片标题"),
+    (0x101D01400, "高级音效 · Pro", "高级音效", "Pro 标识: 高级音效标题"),
+    (0x101CFD9D0, "Pro 专属 · 场景预设与均衡器", "场景预设与均衡器", "Pro 标识: 高级音效副标题"),
+]
+
 ADRP_X16 = lambda delta_pages: (0x90000000 | ((delta_pages & 3) << 29) |
                                 (((delta_pages >> 2) & 0x7FFFF) << 5) | 16) & 0xFFFFFFFF
 LDR_X16_X16 = lambda off: (0xF9400000 | ((off >> 3) << 10) | (16 << 5) | 16) & 0xFFFFFFFF
@@ -107,14 +115,28 @@ def patch_binary(path, verify_only=False):
         if cur != old:
             print("[patch61]   !! %#x expect %#010x got %#010x  %s" % (va, old, cur, desc))
             ok = False
+    for (va, old, new, desc) in STRING_PATCHES:
+        o = mo.va2off(va)
+        cur = bytes(data[o:o + len(old.encode("utf-8")) + 1])
+        if cur != old.encode("utf-8") + b"\0":
+            print("[patch61]   !! %#x string mismatch %r  %s" % (va, cur, desc))
+            ok = False
+        if len(new.encode("utf-8")) + 1 > len(old.encode("utf-8")) + 1:
+            die("string patch too long: " + desc)
     if not ok:
         die("binary patch expectations failed (base ipa mismatch?)")
     if verify_only:
-        print("[patch61] verify ok (%d patches)" % len(all_patches))
+        print("[patch61] verify ok (%d insn + %d strings)" % (len(all_patches), len(STRING_PATCHES)))
         return
     for (va, old, new, desc) in all_patches:
         mo.write_u32(data, va, new)
         print("[patch61] patch %#x: %#010x -> %#010x  (%s)" % (va, old, new, desc))
+    for (va, old, new, desc) in STRING_PATCHES:
+        o = mo.va2off(va)
+        ob = old.encode("utf-8")
+        nb = new.encode("utf-8")
+        data[o:o + len(ob) + 1] = nb + b"\0" * (len(ob) + 1 - len(nb))
+        print("[patch61] string %#x: %s -> %s  (%s)" % (va, old, new, desc))
     with open(path, "wb") as f:
         f.write(data)
 
