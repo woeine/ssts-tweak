@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ios61-build
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-latest
