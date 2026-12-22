@@ -434,12 +434,14 @@ private final class ProBridge {
     }
 
     private static func setup() {
-        // 宿主读 isPro 时创建的 KeyPath 图案（静态地址）
-        let stubGetKeyPath = base + 0x1b5f264
-        let patWrapped = base + 0x1b6e668
-        let patStorage = base + 0x1b6e690
-        fnGet = base + 0x1b5aa64      // Combine Published._enclosingInstance getter
-        fnSet = base + 0x1b5aa70      // Combine Published._enclosingInstance setter
+        // 宿主读 isPro 时创建的 KeyPath 图案（静态地址；注意 base 是 slide，
+        // 常量必须用完整 VA（0x101......），之前误写成 0x1...... 导致调用未映射地址直接闪退）
+        let stubGetKeyPath = base + 0x101_b5f264
+        let patWrapped = base + 0x101_b6e668
+        let patStorage = base + 0x101_b6e690
+        fnGet = base + 0x101_b5aa64      // Combine Published._enclosingInstance getter
+        fnSet = base + 0x101_b5aa70      // Combine Published._enclosingInstance setter
+        log("pro setup begin stub=\(hex(stubGetKeyPath)) pat=\(hex(patWrapped))/\(hex(patStorage)) get=\(hex(fnGet)) set=\(hex(fnSet))")
         guard let p1 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
                                    UnsafeRawPointer(bitPattern: UInt(patWrapped))!),
               let p2 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
