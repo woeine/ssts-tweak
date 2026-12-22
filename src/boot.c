@@ -48,7 +48,7 @@ __attribute__((naked)) void orig_call_with_self(void) {
         "stp x29, x30, [sp, #0x10]\n\t"
         "str x20, [sp]\n\t"
         "mov x20, x6\n\t"
-        "bl orig_load_trampoline\n\t"
+        "bl _orig_load_trampoline\n\t"
         "ldr x20, [sp]\n\t"
         "ldp x29, x30, [sp, #0x10]\n\t"
         "add sp, sp, #0x20\n\t"
