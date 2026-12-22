@@ -49,7 +49,7 @@ func cSetSlot(_ slot: UnsafeMutableRawPointer, _ fn: UnsafeMutableRawPointer)
 @_silgen_name("ssts61_hook_addr")
 func cHookAddr() -> UnsafeMutableRawPointer
 
-@_silgen_name("dyld_get_image_header")
+@_silgen_name("_dyld_get_image_header")
 func cDyldImageHeader(_ index: UInt32) -> UnsafeMutableRawPointer?
 
 // ---- 常量（基于 0x100000000 的静态 VA）--------------------------------------
