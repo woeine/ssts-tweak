@@ -466,7 +466,7 @@ private final class ProBridge {
             log("pro read enter obj=\(hex(obj)) fn=\(hex(fnGet)) kp=\(hex(kpWrapped))/\(hex(kpStorage))")
             cCallGet(UnsafeRawPointer(bitPattern: UInt(fnGet))!, obj, kpWrapped, kpStorage,
                      UnsafeMutableRawPointer(p))
-            log("pro read leave raw=\(hex(out))")
+            log("pro read leave raw=\(hex(p.pointee))")
         }
         return Int(out & 0xff)
     }
