@@ -119,6 +119,42 @@ def patch_binary(path, verify_only=False):
         f.write(data)
 
 
+def insert_weak_dylib(binary, dylib_path):
+    """等价 insert_dylib --weak：往 Mach-O 头部的加载命令空隙追加 LC_LOAD_WEAK_DYLIB。"""
+    buf = bytearray(open(binary, "rb").read())
+    magic, = struct.unpack_from("<I", buf, 0)
+    if magic != 0xFEEDFACF:
+        die("insert_weak_dylib: not 64-bit mach-o")
+    ncmds, sizeofcmds = struct.unpack_from("<II", buf, 16)
+    hdr_end = 32 + sizeofcmds
+    # 找到第一条 section 的文件偏移，确认加载命令区有空隙
+    first_sect_off = None
+    off = 32
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", buf, off)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            nsects, = struct.unpack_from("<I", buf, off + 64)
+            so = off + 72
+            for _ in range(nsects):
+                foff, = struct.unpack_from("<I", buf, so + 48)
+                if foff and (first_sect_off is None or foff < first_sect_off):
+                    first_sect_off = foff
+                so += 80
+        off += cmdsize
+    raw = dylib_path.encode("utf-8") + b"\x00"
+    cmdsize = (24 + len(raw) + 7) & ~7
+    if first_sect_off is None or hdr_end + cmdsize > first_sect_off:
+        die("insert_weak_dylib: no room in load commands area (end=%#x first_sect=%s)" % (hdr_end, first_sect_off))
+    if any(buf[hdr_end:hdr_end + cmdsize]):
+        die("insert_weak_dylib: padding not zeroed")
+    struct.pack_into("<IIIIII", buf, hdr_end, 0x80000018, cmdsize, 24, 2, 0x00010000, 0x00010000)
+    buf[hdr_end + 24:hdr_end + 24 + len(raw)] = raw
+    struct.pack_into("<II", buf, 16, ncmds + 1, sizeofcmds + cmdsize)
+    with open(binary, "wb") as f:
+        f.write(buf)
+    print("[patch61] inserted LC_LOAD_WEAK_DYLIB %s (cmdsize=%d, ncmds=%d->%d)" % (dylib_path, cmdsize, ncmds, ncmds + 1))
+
+
 def extract_ipa(ipa, work):
     if os.path.isdir(work):
         shutil.rmtree(work)
@@ -168,6 +204,7 @@ def main():
     ap.add_argument("--out-orig", required=True)
     ap.add_argument("--out-clone", required=True)
     ap.add_argument("--no-insert", action="store_true")
+    ap.add_argument("--py-insert", action="store_true", help="用纯 Python 插入 LC_LOAD_WEAK_DYLIB（无需 insert_dylib 二进制）")
     ap.add_argument("--no-codesign", action="store_true")
     ap.add_argument("--just-patch", action="store_true", help="只验证/打补丁主二进制后退出(本地测试)")
     args = ap.parse_args()
@@ -185,7 +222,9 @@ def main():
     fw = os.path.join(app, "Frameworks")
     os.makedirs(fw, exist_ok=True)
     shutil.copy2(args.dylib, os.path.join(fw, "libssts61.dylib"))
-    if not args.no_insert:
+    if args.py_insert:
+        insert_weak_dylib(binary, "@executable_path/Frameworks/libssts61.dylib")
+    elif not args.no_insert:
         if not os.path.isfile(args.insert_dylib):
             die("insert_dylib not found: " + args.insert_dylib)
         run([args.insert_dylib, "--inplace", "--weak",
