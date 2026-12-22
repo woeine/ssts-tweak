@@ -425,33 +425,36 @@ private final class ProBridge {
     private static var fnGet: UInt64 = 0
     private static var fnSet: UInt64 = 0
     private static var lastLogged = -1
+    private static var objLogged: UInt64 = 0
+    private static var ticks = 0
+    private static var busy = false
 
     private static func hex(_ v: UInt64) -> String { String(v, radix: 16) }
 
+    // 注意：全部放到后台队列！调用 Combine Published 下标期间万一阻塞，主线程（UI）不受影响
     static func start(_ mainBase: UInt64) {
         base = mainBase
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { setup() }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.2) { setup() }
     }
 
     private static func setup() {
-        // 宿主读 isPro 时创建的 KeyPath 图案（静态地址；注意 base 是 slide，
-        // 常量必须用完整 VA（0x101......），之前误写成 0x1...... 导致调用未映射地址直接闪退）
         let stubGetKeyPath = base + 0x101_b5f264
         let patWrapped = base + 0x101_b6e668
         let patStorage = base + 0x101_b6e690
-        fnGet = base + 0x101_b5aa64      // Combine Published._enclosingInstance getter
-        fnSet = base + 0x101_b5aa70      // Combine Published._enclosingInstance setter
+        fnGet = base + 0x101_b5aa64
+        fnSet = base + 0x101_b5aa70
         log("pro setup begin stub=\(hex(stubGetKeyPath)) pat=\(hex(patWrapped))/\(hex(patStorage)) get=\(hex(fnGet)) set=\(hex(fnSet))")
-        guard let p1 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
-                                   UnsafeRawPointer(bitPattern: UInt(patWrapped))!),
-              let p2 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
-                                   UnsafeRawPointer(bitPattern: UInt(patStorage))!) else {
-            log("pro keypath create failed")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { setup() }
+        let p1 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
+                             UnsafeRawPointer(bitPattern: UInt(patWrapped))!)
+        let p2 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
+                             UnsafeRawPointer(bitPattern: UInt(patStorage))!)
+        if p1 == nil || p2 == nil {
+            log("pro keypath create failed p1=\(p1 == nil ? "nil" : "ok") p2=\(p2 == nil ? "nil" : "ok")")
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) { setup() }
             return
         }
-        kpWrapped = UInt64(UInt(bitPattern: p1))
-        kpStorage = UInt64(UInt(bitPattern: p2))
+        kpWrapped = UInt64(UInt(bitPattern: p1!))
+        kpStorage = UInt64(UInt(bitPattern: p2!))
         ready = true
         log("pro keypath ok wrapped=\(hex(kpWrapped)) storage=\(hex(kpStorage))")
         tick()
@@ -460,8 +463,10 @@ private final class ProBridge {
     private static func readIsPro(_ obj: UInt64) -> Int {
         var out: UInt64 = 0
         withUnsafeMutablePointer(to: &out) { p in
+            log("pro read enter obj=\(hex(obj)) fn=\(hex(fnGet)) kp=\(hex(kpWrapped))/\(hex(kpStorage))")
             cCallGet(UnsafeRawPointer(bitPattern: UInt(fnGet))!, obj, kpWrapped, kpStorage,
                      UnsafeMutableRawPointer(p))
+            log("pro read leave raw=\(hex(out))")
         }
         return Int(out & 0xff)
     }
@@ -469,18 +474,27 @@ private final class ProBridge {
     private static func writeIsPro(_ obj: UInt64, _ value: UInt64) -> Int {
         var v = value
         withUnsafeMutablePointer(to: &v) { p in
+            log("pro write enter obj=\(hex(obj)) value=\(value)")
             cCallSet(UnsafeRawPointer(bitPattern: UInt(fnSet))!, UnsafeMutableRawPointer(p),
                      obj, kpWrapped, kpStorage)
+            log("pro write leave")
         }
         return readIsPro(obj)
     }
 
     private static func tick() {
         defer {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { tick() }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { tick() }
         }
-        guard ready else { return }
+        guard ready, !busy else { return }
+        busy = true
+        defer { busy = false }
+        ticks += 1
         let obj = readU64(base + kProSharedGlobal)
+        if obj != objLogged || ticks <= 3 {
+            objLogged = obj
+            log("pro tick #\(ticks) obj=\(hex(obj))")
+        }
         guard obj >= 0x1_0000_0000, (obj & 7) == 0 else { return }
         let before = readIsPro(obj)
         var after = before
