@@ -59,7 +59,7 @@ __attribute__((naked)) void orig_call_with_self(void) {
 
 /* 主程序 slide：dylib 的 Swift 侧经此获取镜像基址（避免 @_silgen_name 处理 dyld 符号） */
 uint64_t ssts61_main_slide(void) {
-    const struct mach_header *h = dyld_get_image_header(0);
+    const struct mach_header *h = _dyld_get_image_header(0);
     return (uint64_t)(uintptr_t)h - 0x100000000ULL;
 }
 
