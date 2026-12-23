@@ -1,0 +1,9 @@
+== boot.c
+== Hook.swift
+src/Hook.swift:481:66: error: cannot convert value of type 'UnsafeRawPointer' to expected argument type 'UnsafeMutableRawPointer'
+479 |         var v = value
+480 |         withUnsafePointer(to: &v) { p in
+481 |             cCallSet(UnsafeRawPointer(bitPattern: UInt(fnSet))!, UnsafeRawPointer(p),
+    |                                                                  `- error: cannot convert value of type 'UnsafeRawPointer' to expected argument type 'UnsafeMutableRawPointer'
+482 |                      obj, kpWrapped, kpStorage)
+483 |         }
