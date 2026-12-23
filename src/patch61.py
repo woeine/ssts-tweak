@@ -31,6 +31,10 @@ PATCHES = [
     (0x10011E768, 0x36000528, 0xD503201F, "试用资格检查 tbz -> nop"),
     (0x10011E7E4, 0x0A330121, 0x52800001, "试用阶段强制 begin: bic w1,w9,w19 -> mov w1,#0"),
     (0x1000DFF90, 0x54000281, 0xD503201F, "许可校验比较 b.ne -> nop（恒走成功，不扣免费次数）"),
+    # SenseVoiceModelManager 的“模型已安装”判定：两个大小比较后的 cset 恒置 1
+    # （model.int8.onnx > 100MB 与 tokens.txt > 1000B 不满足时也视为已安装）
+    (0x1000EA608, 0x1A9FD7FA, 0x5280003A, "模型安装检查 cset w26,gt -> mov w26,#1"),
+    (0x1000EA7F4, 0x1A9FD7F7, 0x52800037, "模型安装检查 cset w23,gt -> mov w23,#1"),
 ]
 
 # 纯 UI 文案替换（去除 Pro 标识；新串须不超原串长度）

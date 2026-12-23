@@ -81,14 +81,17 @@ void *ssts61_get_keypath(void *stub, void *pattern) {
 }
 
 // x0=fn, x1=self, x2=kp1, x3=kp2, x4=out（x8 为泛型返回值间接缓冲）
+// 注意：blr 会覆盖 x30，naked 函数必须先保存 x30（否则 callee 返回后 ret 跳到自身死循环）
 __attribute__((naked)) void ssts61_call_get(void) {
     __asm__ volatile(
+        "stp x29, x30, [sp, #-0x10]!\n\t"
         "mov x8, x4\n\t"
         "mov x9, x0\n\t"
         "mov x0, x1\n\t"
         "mov x1, x2\n\t"
         "mov x2, x3\n\t"
         "blr x9\n\t"
+        "ldp x29, x30, [sp], #0x10\n\t"
         "ret\n\t"
     );
 }
@@ -96,12 +99,14 @@ __attribute__((naked)) void ssts61_call_get(void) {
 // x0=fn, x1=&newValue, x2=self, x3=kp1, x4=kp2
 __attribute__((naked)) void ssts61_call_set(void) {
     __asm__ volatile(
+        "stp x29, x30, [sp, #-0x10]!\n\t"
         "mov x9, x0\n\t"
         "mov x0, x1\n\t"
         "mov x1, x2\n\t"
         "mov x2, x3\n\t"
         "mov x3, x4\n\t"
         "blr x9\n\t"
+        "ldp x29, x30, [sp], #0x10\n\t"
         "ret\n\t"
     );
 }

@@ -226,14 +226,15 @@ private final class PluginBridge {
                 }
             }
         }
-        // 3) script_current.json：cid 命中 token，或刚刚写入（≤180s，视为当前播放集）
+        // 3) script_current.json：只在 cid 命中本集 token 时采用。
+        //    绝不能用「刚写入(mtime 新鲜)」兜底：番茄播完切到云听等无稿源时，
+        //    script_current.json 仍是上一集番茄的且 mtime 很新，会造成串稿。
         let currents = docs.filter({ last($0.path) == "script_current.json" && !$0.lines.isEmpty })
         if let cur = currents.max(by: { $0.mtime < $1.mtime }) {
             let cidOk = !cur.cid.isEmpty && tokens.contains(cur.cid)
-            let fresh = t0 - cur.mtime >= 0 && t0 - cur.mtime <= 180
-            if cidOk || fresh {
+            if cidOk {
                 if let ep = build(cur, sourceId: sourceId, bookUrl: bookUrl, episodeUrl: episodeUrl) {
-                    log("plugin hit by script_current cid=\(cur.cid) fresh=\(fresh) lines=\(cur.lines.count)")
+                    log("plugin hit by script_current cid=\(cur.cid) lines=\(cur.lines.count)")
                     return ep
                 }
             }
@@ -416,7 +417,11 @@ public func ssts61Hook(_ a: String, _ b: String, _ c: String, _ selfVal: UInt64)
 // Pro 解锁：不再直接改写 @Published 包装器的内存（6.1 的 Combined Published 布局不同，
 // 之前按 obj+off 写 1/9999 把 Published 存储指针写坏，导致所有观察 ProLicenseManager
 // 的界面在 Combine Published getter 里崩溃）。改为通过宿主自己的 KeyPath 调用 Combine
-// 的静态下标 setter（_enclosingInstance:wrapped:storage:），由 Combine 正常更新状态。
+// 的静态下标 getter/setter（_enclosingInstance:wrapped:storage:），由 Combine 正常更新状态。
+//
+// 注意：getter 的返回值是 24 字节（Published<Bool>.Storage），经 x8 间接缓冲写回，
+// 所以 out 必须是 >= 24 字节的缓冲。另外 ssts61_call_get/set 是两个 naked 函数，
+// 内部 blr 之前必须保存 x30（曾在后台线程 ret 自旋烧满 100% CPU、导致 isPro 从未写入）。
 private final class ProBridge {
     private static var base: UInt64 = 0
     private static var ready = false
@@ -424,14 +429,14 @@ private final class ProBridge {
     private static var kpStorage: UInt64 = 0
     private static var fnGet: UInt64 = 0
     private static var fnSet: UInt64 = 0
-    private static var lastLogged = -1
+    private static var lastLogged = -2
     private static var objLogged: UInt64 = 0
     private static var ticks = 0
-    private static var busy = false
+    private static var writeInFlight = false
 
     private static func hex(_ v: UInt64) -> String { String(v, radix: 16) }
 
-    // 注意：全部放到后台队列！调用 Combine Published 下标期间万一阻塞，主线程（UI）不受影响
+    // 全部放到后台队列：读取/写入都不占主线程；写入动作再切回主线程，避免 SwiftUI 后台发布告警
     static func start(_ mainBase: UInt64) {
         base = mainBase
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.2) { setup() }
@@ -461,50 +466,51 @@ private final class ProBridge {
     }
 
     private static func readIsPro(_ obj: UInt64) -> Int {
-        var out: UInt64 = 0
-        withUnsafeMutablePointer(to: &out) { p in
-            log("pro read enter obj=\(hex(obj)) fn=\(hex(fnGet)) kp=\(hex(kpWrapped))/\(hex(kpStorage))")
+        // Published<Bool>.Storage 24 字节，留 32 字节缓冲
+        var buf = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+        withUnsafeMutablePointer(to: &buf) { p in
             cCallGet(UnsafeRawPointer(bitPattern: UInt(fnGet))!, obj, kpWrapped, kpStorage,
                      UnsafeMutableRawPointer(p))
-            log("pro read leave raw=\(hex(p.pointee))")
         }
-        return Int(out & 0xff)
+        return Int(buf.0 & 0xff)
     }
 
-    private static func writeIsPro(_ obj: UInt64, _ value: UInt64) -> Int {
+    private static func writeIsPro(_ obj: UInt64, _ value: UInt8) -> Int {
         var v = value
-        withUnsafeMutablePointer(to: &v) { p in
-            log("pro write enter obj=\(hex(obj)) value=\(value)")
-            cCallSet(UnsafeRawPointer(bitPattern: UInt(fnSet))!, UnsafeMutableRawPointer(p),
+        withUnsafePointer(to: &v) { p in
+            cCallSet(UnsafeRawPointer(bitPattern: UInt(fnSet))!, UnsafeRawPointer(p),
                      obj, kpWrapped, kpStorage)
-            log("pro write leave")
         }
         return readIsPro(obj)
     }
 
     private static func tick() {
-        defer {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { tick() }
-        }
-        guard ready, !busy else { return }
-        busy = true
-        defer { busy = false }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { tick() }
+        guard ready else { return }
         ticks += 1
         let obj = readU64(base + kProSharedGlobal)
-        if obj != objLogged || ticks <= 3 {
+        if obj != objLogged {
             objLogged = obj
             log("pro tick #\(ticks) obj=\(hex(obj))")
         }
         guard obj >= 0x1_0000_0000, (obj & 7) == 0 else { return }
         let before = readIsPro(obj)
-        var after = before
-        if before != 1 {
-            after = writeIsPro(obj, 1)
-            log("pro combine set: isPro \(before)->\(after) obj=\(hex(obj))")
+        if before == 1 {
+            if lastLogged != 1 {
+                lastLogged = 1
+                log("pro isPro=1 (unlocked) obj=\(hex(obj))")
+            }
+            return
         }
-        if after != lastLogged {
-            lastLogged = after
-            if before == 1 { log("pro combine: isPro=\(before) (already pro)") }
+        if writeInFlight { return }
+        writeInFlight = true
+        DispatchQueue.main.async {
+            let after = writeIsPro(obj, 1)
+            writeInFlight = false
+            if after != lastLogged || ticks <= 5 {
+                lastLogged = after
+                log("pro set isPro \(before)->\(after) obj=\(hex(obj))")
+            }
         }
     }
 }
