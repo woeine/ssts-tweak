@@ -413,7 +413,14 @@ public func ssts61Hook(_ a: String, _ b: String, _ c: String, _ selfVal: UInt64)
     if let ep = PluginBridge.transcript(a, b, c) {
         return ep
     }
-    return origCallWithSelf(a, b, c, selfVal)
+    let orig = origCallWithSelf(a, b, c, selfVal)
+    // 旧版本脚本兜底（fresh≤180s）可能把上一集番茄稿以本集 URL 写进宿主缓存；
+    // 这种缓存 engine=="plugin" 而当前 PluginBridge 未命中，直接当未命中处理，让宿主重新识别。
+    if let o = orig, o.engine == "plugin" {
+        log("drop stale plugin cache engine=plugin")
+        return nil
+    }
+    return orig
 }
 
 // ---- Pro 解锁（运行时改写 @Published 存储） ---------------------------------
