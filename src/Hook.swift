@@ -61,7 +61,10 @@ func cGetKeypath(_ stub: UnsafeMutableRawPointer, _ pattern: UnsafeRawPointer) -
 func cCallGet(_ fn: UnsafeRawPointer, _ selfObj: UInt64, _ kp1: UInt64, _ kp2: UInt64, _ out: UnsafeMutableRawPointer)
 
 @_silgen_name("ssts61_call_set")
-func cCallSet(_ fn: UnsafeRawPointer, _ val: UnsafeMutableRawPointer, _ selfObj: UInt64, _ kp1: UInt64, _ kp2: UInt64)
+func cCallSet(_ fn: UnsafeRawPointer, _ val: UnsafeRawPointer, _ selfObj: UInt64, _ kp1: UInt64, _ kp2: UInt64)
+
+@_silgen_name("ssts61_release")
+func cRelease(_ stub: UnsafeRawPointer, _ obj: UnsafeRawPointer)
 
 // ---- 常量（主二进制未滑动时的静态 VA）----------------------------------------
 // 注：cMainSlide() 返回 slide = _dyld_get_image_header(0) - 0x100000000，
@@ -425,10 +428,10 @@ public func ssts61Hook(_ a: String, _ b: String, _ c: String, _ selfVal: UInt64)
 private final class ProBridge {
     private static var base: UInt64 = 0
     private static var ready = false
-    private static var kpWrapped: UInt64 = 0
-    private static var kpStorage: UInt64 = 0
+    private static var stubGetKeyPath: UInt64 = 0
     private static var fnGet: UInt64 = 0
     private static var fnSet: UInt64 = 0
+    private static var stubRelease: UInt64 = 0
     private static var lastLogged = -2
     private static var objLogged: UInt64 = 0
     private static var ticks = 0
@@ -442,44 +445,57 @@ private final class ProBridge {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.2) { setup() }
     }
 
+    // 每次都新建 KeyPath（getter 借引用用后释放；setter 可能消费，故不释放）
+    private static func makeKps() -> (UInt64, UInt64)? {
+        let stub = UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!
+        guard let p1 = cGetKeypath(stub, UnsafeRawPointer(bitPattern: UInt(base + 0x101_b6e668))!),
+              let p2 = cGetKeypath(stub, UnsafeRawPointer(bitPattern: UInt(base + 0x101_b6e690))!) else {
+            return nil
+        }
+        return (UInt64(UInt(bitPattern: p1)), UInt64(UInt(bitPattern: p2)))
+    }
+
     private static func setup() {
-        let stubGetKeyPath = base + 0x101_b5f264
-        let patWrapped = base + 0x101_b6e668
-        let patStorage = base + 0x101_b6e690
+        stubGetKeyPath = base + 0x101_b5f264
         fnGet = base + 0x101_b5aa64
         fnSet = base + 0x101_b5aa70
-        log("pro setup begin stub=\(hex(stubGetKeyPath)) pat=\(hex(patWrapped))/\(hex(patStorage)) get=\(hex(fnGet)) set=\(hex(fnSet))")
-        let p1 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
-                             UnsafeRawPointer(bitPattern: UInt(patWrapped))!)
-        let p2 = cGetKeypath(UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!,
-                             UnsafeRawPointer(bitPattern: UInt(patStorage))!)
-        if p1 == nil || p2 == nil {
-            log("pro keypath create failed p1=\(p1 == nil ? "nil" : "ok") p2=\(p2 == nil ? "nil" : "ok")")
+        stubRelease = base + 0x101_b5f378
+        log("pro setup begin stub=\(hex(stubGetKeyPath)) pat=\(hex(base + 0x101_b6e668))/\(hex(base + 0x101_b6e690)) get=\(hex(fnGet)) set=\(hex(fnSet))")
+        guard let (k1, k2) = makeKps() else {
+            log("pro keypath create failed")
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) { setup() }
             return
         }
-        kpWrapped = UInt64(UInt(bitPattern: p1!))
-        kpStorage = UInt64(UInt(bitPattern: p2!))
+        log("pro keypath ok wrapped=\(hex(k1)) storage=\(hex(k2))")
+        releaseKps(k1, k2)
         ready = true
-        log("pro keypath ok wrapped=\(hex(kpWrapped)) storage=\(hex(kpStorage))")
         tick()
     }
 
+    private static func releaseKps(_ k1: UInt64, _ k2: UInt64) {
+        let rel = UnsafeRawPointer(bitPattern: UInt(stubRelease))!
+        if let p = UnsafeMutableRawPointer(bitPattern: UInt(k1)) { cRelease(rel, UnsafeRawPointer(p)) }
+        if let p = UnsafeMutableRawPointer(bitPattern: UInt(k2)) { cRelease(rel, UnsafeRawPointer(p)) }
+    }
+
     private static func readIsPro(_ obj: UInt64) -> Int {
+        guard let (k1, k2) = makeKps() else { return 0 }
         // Published<Bool>.Storage 24 字节，留 32 字节缓冲
         var buf = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
         withUnsafeMutablePointer(to: &buf) { p in
-            cCallGet(UnsafeRawPointer(bitPattern: UInt(fnGet))!, obj, kpWrapped, kpStorage,
+            cCallGet(UnsafeRawPointer(bitPattern: UInt(fnGet))!, obj, k1, k2,
                      UnsafeMutableRawPointer(p))
         }
+        releaseKps(k1, k2)
         return Int(buf.0 & 0xff)
     }
 
     private static func writeIsPro(_ obj: UInt64, _ value: UInt8) -> Int {
+        guard let (k1, k2) = makeKps() else { return 0 }
         var v = value
         withUnsafePointer(to: &v) { p in
             cCallSet(UnsafeRawPointer(bitPattern: UInt(fnSet))!, UnsafeRawPointer(p),
-                     obj, kpWrapped, kpStorage)
+                     obj, k1, k2)
         }
         return readIsPro(obj)
     }

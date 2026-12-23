@@ -110,3 +110,9 @@ __attribute__((naked)) void ssts61_call_set(void) {
         "ret\n\t"
     );
 }
+
+// 调用 swift_release 桩释放 KeyPath 对象：x0=stub, x1=obj
+void ssts61_release(void *stub, void *p) {
+    void (*fn)(void *) = (void (*)(void *))stub;
+    fn(p);
+}
