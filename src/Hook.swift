@@ -653,33 +653,54 @@ public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
 private final class ModelConfigBridge {
     private static var base: UInt64 = 0
     private static var lastApplied = ""
+    private static var ticks = 0
+    private static var copyTried = false
 
     static func start(_ b: UInt64) {
         base = b
+        log("mcfg start rev=0c0b127")
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { tick() }
     }
 
     private static func tick() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { tick() }
+        ticks += 1
         let obj = readU64(base + 0x1022_23610)
         let offB = readU64(base + 0x1021_76720)
-        guard obj >= 0x1_0000_0000, (obj & 7) == 0, offB >= 0x8, offB < 0x4000 else { return }
         let dir = NSHomeDirectory() + "/Library/Application Support/ssts/models/sense-voice"
         let mp = dir + "/model.int8.onnx"
         let tp = dir + "/tokens.txt"
         let fm = FileManager.default
-        if !fm.fileExists(atPath: mp) || !fm.fileExists(atPath: tp) { return }
-        let p = obj + offB
-        let cur = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
-        let th = readU64(p + 32)
-        if cur == mp && th >= 1 { return }
-        if let ps = UnsafeMutablePointer<String>(bitPattern: UInt(p)) { ps.pointee = mp }
-        if let pt = UnsafeMutablePointer<String>(bitPattern: UInt(p + 16)) { pt.pointee = tp }
-        if let pi = UnsafeMutablePointer<Int>(bitPattern: UInt(p + 32)) { pi.pointee = 2 }
-        let readback = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
-        if readback != lastApplied {
-            lastApplied = readback
-            log("mcfg set threads=2 model=[\(mp)] tokens=[\(tp)] readback=[\(readback)]")
+        let exM = fm.fileExists(atPath: mp)
+        let exT = fm.fileExists(atPath: tp)
+        var cur = ""
+        if obj >= 0x1_0000_0000, (obj & 7) == 0, offB >= 0x8, offB < 0x4000 {
+            let p = obj + offB
+            cur = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
+            let th = readU64(p + 32)
+            if ticks <= 3 || (ticks % 15 == 0 && cur != mp) {
+                log("mcfg tick #\(ticks) obj=\(String(obj, radix: 16)) offB=\(String(offB, radix: 16)) exM=\(exM) exT=\(exT) cur=[\(cur)] th=\(th)")
+            }
+            if !exM || !exT {
+                if !copyTried {
+                    copyTried = true
+                    log("mcfg files missing -> trigger copy")
+                    DispatchQueue.global(qos: .utility).async { ensureModelFiles() }
+                }
+                return
+            }
+            copyTried = false
+            if cur == mp && th >= 1 { return }
+            if let ps = UnsafeMutablePointer<String>(bitPattern: UInt(p)) { ps.pointee = mp }
+            if let pt = UnsafeMutablePointer<String>(bitPattern: UInt(p + 16)) { pt.pointee = tp }
+            if let pi = UnsafeMutablePointer<Int>(bitPattern: UInt(p + 32)) { pi.pointee = 2 }
+            let readback = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
+            if readback != lastApplied {
+                lastApplied = readback
+                log("mcfg set threads=2 model=[\(mp)] tokens=[\(tp)] readback=[\(readback)]")
+            }
+        } else if ticks <= 3 {
+            log("mcfg tick #\(ticks) obj=\(String(obj, radix: 16)) offB=\(String(offB, radix: 16)) (obj not ready)")
         }
     }
 }
