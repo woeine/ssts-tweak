@@ -610,6 +610,38 @@ public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
         i += 2
     }
     log("marg tail x6=\(r[6]) x7=\(r[7])")
+    // 读取 x20 对象（0x102223610 单例）里 runner 配置字段（偏移变量 0x102176718/0x102176720）
+    let base = cMainSlide()
+    let obj = readU64(base + 0x1022_23610)
+    let offA = readU64(base + 0x1021_76718)
+    let offB = readU64(base + 0x1021_76720)
+    log("marg obj=\(String(obj, radix: 16)) offA=\(String(offA, radix: 16)) offB=\(String(offB, radix: 16))")
+    if obj >= 0x1_0000_0000, (obj & 7) == 0, offB < 0x4000, offA < 0x4000 {
+        let pB = obj + offB
+        let words = (0..<5).map { readU64(pB + UInt64($0 * 8)) }
+        log("marg fB " + words.map { String($0, radix: 16) }.joined(separator: " "))
+        if let s0 = decodeSwiftStr(words[0], words[1]) {
+            var ex = ""
+            if s0.hasPrefix("/") {
+                if let a = try? fm.attributesOfItem(atPath: s0) {
+                    ex = " exists size=\((a[.size] as? NSNumber)?.int64Value ?? -1)"
+                } else { ex = " MISSING" }
+            }
+            log("marg modelPath: [\(s0)]\(ex)")
+        }
+        if let s1 = decodeSwiftStr(words[2], words[3]) {
+            var ex = ""
+            if s1.hasPrefix("/") {
+                if let a = try? fm.attributesOfItem(atPath: s1) {
+                    ex = " exists size=\((a[.size] as? NSNumber)?.int64Value ?? -1)"
+                } else { ex = " MISSING" }
+            }
+            log("marg tokensPath: [\(s1)]\(ex)")
+        }
+        log("marg threads?=\(words[4])")
+        let pA = obj + offA
+        log("marg fA obj=\(String(readU64(pA), radix: 16))")
+    }
 }
 
 // ---- 模型释放 ----------------------------------------------------------------
