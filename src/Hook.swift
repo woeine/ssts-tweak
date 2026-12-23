@@ -590,7 +590,6 @@ private func decodeSwiftStr(_ a: UInt64, _ b: UInt64) -> String? {
 
 @_silgen_name("ssts61_log_model_args")
 public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
-    ModelConfigBridge.applyNow()
     let r = regs
     log("marg raw \(String(r[0], radix:16)) \(String(r[1], radix:16)) \(String(r[2], radix:16)) \(String(r[3], radix:16)) \(String(r[4], radix:16)) \(String(r[5], radix:16)) \(String(r[6], radix:16)) \(String(r[7], radix:16))")
     let fm = FileManager.default
@@ -642,67 +641,6 @@ public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
         log("marg threads?=\(words[4])")
         let pA = obj + offA
         log("marg fA obj=\(String(readU64(pA), radix: 16))")
-    }
-}
-
-// ---- 模型配置注入：把 runner 需要的 (modelPath, tokensPath, threads) 写进宿主单例 ----
-// 宿主只有在 App 内下载模型成功(0x1000def0c 的配置异步函数)时才会填充该字段；
-// 我们免下载内置模型时该字段保持默认空串 → SenseVoiceRunner init 收到空 modelPath → 创建
-// OfflineRecognizer 失败（0x1000f02fc「识别模型初始化失败，请重新下载」）。
-// 字段位置：[0x102223610] 单例 + 偏移变量 [0x102176720]；结构 = (String modelPath,
-// String tokensPath, Int threads)。这里直接按 Swift String 布局写入并每 2s 自检维持。
-private final class ModelConfigBridge {
-    private static var base: UInt64 = 0
-    private static var keepM = ""
-    private static var keepT = ""
-
-    static func start(_ b: UInt64) {
-        base = b
-        log("mcfg jit start rev=1")
-    }
-
-    private static func raw4(_ p: UInt64) -> String {
-        return String(readU64(p), radix: 16) + " " + String(readU64(p + 8), radix: 16) + " " + String(readU64(p + 16), radix: 16) + " " + String(readU64(p + 24), radix: 16) + " " + String(readU64(p + 32), radix: 16)
-    }
-
-    // 在宿主读取 cfg 字段前同步调用：用原始 16 字节 copy 写入 (modelPath, tokensPath) + threads=2
-    static func applyNow() {
-        let obj = readU64(base + 0x1022_23610)
-        let offB = readU64(base + 0x1021_76720)
-        guard obj >= 0x1_0000_0000, (obj & 7) == 0, offB >= 0x8, offB < 0x4000 else {
-            log("mcfg apply bad obj=\(String(obj, radix: 16)) offB=\(String(offB, radix: 16))")
-            return
-        }
-        let dir = NSHomeDirectory() + "/Library/Application Support/ssts/models/sense-voice"
-        let mp = dir + "/model.int8.onnx"
-        let tp = dir + "/tokens.txt"
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: mp), fm.fileExists(atPath: tp) else {
-            log("mcfg apply files missing")
-            return
-        }
-        let p = obj + offB
-        let before = raw4(p)
-        keepM = mp
-        keepT = tp
-        var w0: UInt64 = 0
-        var w1: UInt64 = 0
-        withUnsafeBytes(of: &keepM) { raw in
-            w0 = raw.load(fromByteOffset: 0, as: UInt64.self)
-            w1 = raw.load(fromByteOffset: 8, as: UInt64.self)
-            UnsafeMutableRawPointer(bitPattern: UInt(p))!.copyMemory(from: raw.baseAddress!, byteCount: 16)
-        }
-        withUnsafeBytes(of: &keepT) { raw in
-            UnsafeMutableRawPointer(bitPattern: UInt(p + 16))!.copyMemory(from: raw.baseAddress!, byteCount: 16)
-        }
-        // 额外给写入的字符串对象 +1 retain（宿主复位释放字段时不会把存储弄坏）
-        let retainStub = base + 0x101_b5f390
-        let objWord = (w0 >> 60 == 0) ? w0 : w1
-        if objWord >= 0x1_0000_0000, let op = UnsafeMutableRawPointer(bitPattern: UInt(objWord)) {
-            cRetain(UnsafeRawPointer(bitPattern: UInt(retainStub))!, UnsafeRawPointer(op))
-        }
-        if let pi = UnsafeMutablePointer<Int>(bitPattern: UInt(p + 32)) { pi.pointee = 2 }
-        log("mcfg apply before=[\(before)] after=[\(raw4(p))] s0=[\(w0) \(w1)]")
     }
 }
 
@@ -765,5 +703,4 @@ public func ssts61Boot() {
     }
     PluginBridge.start()
     ProBridge.start(base)
-    ModelConfigBridge.start(base)
 }
