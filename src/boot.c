@@ -117,43 +117,6 @@ void ssts61_release(void *stub, void *p) {
     fn(p);
 }
 
-/* ---- 诊断 hook：SenseVoiceRunner init(0x1000efcc8) 入口记录参数 -------- */
-void *g_model_orig = 0;
-void ssts61_set_model_orig(void *p) { g_model_orig = p; }
-
-extern void ssts61_log_model_args(void *regs);
-
-__attribute__((naked)) void ssts61_model_init_entry(void) {
-    __asm__ volatile(
-        "stp x29, x30, [sp, #-0x50]!\n\t"
-        "stp x0, x1, [sp, #0x10]\n\t"
-        "stp x2, x3, [sp, #0x20]\n\t"
-        "stp x4, x5, [sp, #0x30]\n\t"
-        "stp x6, x7, [sp, #0x40]\n\t"
-        "add x0, sp, #0x10\n\t"
-        "bl _ssts61_log_model_args\n\t"
-        "ldp x6, x7, [sp, #0x40]\n\t"
-        "ldp x4, x5, [sp, #0x30]\n\t"
-        "ldp x2, x3, [sp, #0x20]\n\t"
-        "ldp x0, x1, [sp, #0x10]\n\t"
-        "ldp x29, x30, [sp], #0x50\n\t"
-        "b _ssts61_model_tramp\n\t"
-    );
-}
-
-__attribute__((naked)) void ssts61_model_tramp(void) {
-    __asm__ volatile(
-        "str x28, [sp, #-0x60]!\n\t"
-        "stp x27, x26, [sp, #0x10]\n\t"
-        "stp x25, x24, [sp, #0x20]\n\t"
-        "adrp x16, _g_model_orig@PAGE\n\t"
-        "ldr x16, [x16, _g_model_orig@PAGEOFF]\n\t"
-        "br x16\n\t"
-    );
-}
-
-void *ssts61_model_hook_addr(void) { return (void *)&ssts61_model_init_entry; }
-
 // 调用 swift_retain 桩：x0=stub, x1=obj
 void ssts61_retain(void *stub, void *p) {
     void (*fn)(void *) = (void (*)(void *))stub;
