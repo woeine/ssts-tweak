@@ -116,3 +116,9 @@ void ssts61_release(void *stub, void *p) {
     void (*fn)(void *) = (void (*)(void *))stub;
     fn(p);
 }
+
+// 调用 swift_retain 桩：x0=stub, x1=obj
+void ssts61_retain(void *stub, void *p) {
+    void (*fn)(void *) = (void (*)(void *))stub;
+    fn(p);
+}

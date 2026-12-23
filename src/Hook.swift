@@ -66,6 +66,9 @@ func cCallSet(_ fn: UnsafeRawPointer, _ val: UnsafeRawPointer, _ selfObj: UInt64
 @_silgen_name("ssts61_release")
 func cRelease(_ stub: UnsafeRawPointer, _ obj: UnsafeRawPointer)
 
+@_silgen_name("ssts61_retain")
+func cRetain(_ stub: UnsafeRawPointer, _ obj: UnsafeRawPointer)
+
 // ---- 常量（主二进制未滑动时的静态 VA）----------------------------------------
 // 注：cMainSlide() 返回 slide = _dyld_get_image_header(0) - 0x100000000，
 //     运行时地址 = 静态 VA + slide，故下面一律直接 base + VA。
@@ -424,14 +427,15 @@ public func ssts61Hook(_ a: String, _ b: String, _ c: String, _ selfVal: UInt64)
 }
 
 // ---- Pro 解锁（运行时改写 @Published 存储） ---------------------------------
-// Pro 解锁：不再直接改写 @Published 包装器的内存（6.1 的 Combined Published 布局不同，
-// 之前按 obj+off 写 1/9999 把 Published 存储指针写坏，导致所有观察 ProLicenseManager
-// 的界面在 Combine Published getter 里崩溃）。改为通过宿主自己的 KeyPath 调用 Combine
-// 的静态下标 getter/setter（_enclosingInstance:wrapped:storage:），由 Combine 正常更新状态。
-//
-// 注意：getter 的返回值是 24 字节（Published<Bool>.Storage），经 x8 间接缓冲写回，
-// 所以 out 必须是 >= 24 字节的缓冲。另外 ssts61_call_get/set 是两个 naked 函数，
-// 内部 blr 之前必须保存 x30（曾在后台线程 ret 自旋烧满 100% CPU、导致 isPro 从未写入）。
+// Pro 解锁：不直接改 @Published 包装器内存，而是通过宿主自己的 KeyPath 调用 Combine
+// Published 的静态下标 getter/setter（_enclosingInstance:wrapped:storage:）。
+// 关键细节（都是踩过的坑）：
+//  1) getter 返回 24 字节（Published<Bool>.Storage），经 x8 间接缓冲写回 -> 缓冲给 32 字节；
+//  2) 调用点对 enclosingInstance 是 +1 所有权：getter 借用（不 retain），setter 前必须
+//     swift_retain(self)（否则对象被多释放一次悬垂，SwiftUI/下次读取时 swift_unknownObjectRetain 崩）；
+//  3) KeyPath 每次 swift_getKeyPath 新建：getter 用后 swift_release；setter 消费（不 release）；
+//  4) 全部在主线程串行执行：后台线程并发读 Published 会与宿主 UI 状态机竞争崩溃；
+//  5) ssts61_call_get/set 是 naked 函数，blr 前必须保存 x30（否则 ret 自旋烧 CPU）。
 private final class ProBridge {
     private static var base: UInt64 = 0
     private static var ready = false
@@ -439,20 +443,20 @@ private final class ProBridge {
     private static var fnGet: UInt64 = 0
     private static var fnSet: UInt64 = 0
     private static var stubRelease: UInt64 = 0
+    private static var stubRetain: UInt64 = 0
     private static var lastLogged = -2
     private static var objLogged: UInt64 = 0
     private static var ticks = 0
-    private static var writeInFlight = false
+    private static var attempts = 0
 
     private static func hex(_ v: UInt64) -> String { String(v, radix: 16) }
 
-    // 全部放到后台队列：读取/写入都不占主线程；写入动作再切回主线程，避免 SwiftUI 后台发布告警
     static func start(_ mainBase: UInt64) {
         base = mainBase
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.2) { setup() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { setup() }
     }
 
-    // 每次都新建 KeyPath（getter 借引用用后释放；setter 可能消费，故不释放）
+    // 每次新建 KeyPath（getter 借引用；setter 消费）
     private static func makeKps() -> (UInt64, UInt64)? {
         let stub = UnsafeMutableRawPointer(bitPattern: UInt(stubGetKeyPath))!
         guard let p1 = cGetKeypath(stub, UnsafeRawPointer(bitPattern: UInt(base + 0x101_b6e668))!),
@@ -467,10 +471,11 @@ private final class ProBridge {
         fnGet = base + 0x101_b5aa64
         fnSet = base + 0x101_b5aa70
         stubRelease = base + 0x101_b5f378
+        stubRetain = base + 0x101_b5f390
         log("pro setup begin stub=\(hex(stubGetKeyPath)) pat=\(hex(base + 0x101_b6e668))/\(hex(base + 0x101_b6e690)) get=\(hex(fnGet)) set=\(hex(fnSet))")
         guard let (k1, k2) = makeKps() else {
             log("pro keypath create failed")
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) { setup() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { setup() }
             return
         }
         log("pro keypath ok wrapped=\(hex(k1)) storage=\(hex(k2))")
@@ -487,7 +492,6 @@ private final class ProBridge {
 
     private static func readIsPro(_ obj: UInt64) -> Int {
         guard let (k1, k2) = makeKps() else { return 0 }
-        // Published<Bool>.Storage 24 字节，留 32 字节缓冲
         var buf = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
         withUnsafeMutablePointer(to: &buf) { p in
             cCallGet(UnsafeRawPointer(bitPattern: UInt(fnGet))!, obj, k1, k2,
@@ -499,6 +503,9 @@ private final class ProBridge {
 
     private static func writeIsPro(_ obj: UInt64, _ value: UInt8) -> Int {
         guard let (k1, k2) = makeKps() else { return 0 }
+        // 宿主编译器在 setter 前会 swift_retain(self)（enclosingInstance 为 +1 所有权）
+        let rn = UnsafeRawPointer(bitPattern: UInt(stubRetain))!
+        if let op = UnsafeMutableRawPointer(bitPattern: UInt(obj)) { cRetain(rn, UnsafeRawPointer(op)) }
         var v = value
         withUnsafePointer(to: &v) { p in
             cCallSet(UnsafeRawPointer(bitPattern: UInt(fnSet))!, UnsafeRawPointer(p),
@@ -508,7 +515,6 @@ private final class ProBridge {
     }
 
     private static func tick() {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { tick() }
         guard ready else { return }
         ticks += 1
         let obj = readU64(base + kProSharedGlobal)
@@ -516,25 +522,26 @@ private final class ProBridge {
             objLogged = obj
             log("pro tick #\(ticks) obj=\(hex(obj))")
         }
-        guard obj >= 0x1_0000_0000, (obj & 7) == 0 else { return }
+        guard obj >= 0x1_0000_0000, (obj & 7) == 0 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { tick() }
+            return
+        }
         let before = readIsPro(obj)
         if before == 1 {
             if lastLogged != 1 {
                 lastLogged = 1
                 log("pro isPro=1 (unlocked) obj=\(hex(obj))")
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { tick() }
             return
         }
-        if writeInFlight { return }
-        writeInFlight = true
-        DispatchQueue.main.async {
-            let after = writeIsPro(obj, 1)
-            writeInFlight = false
-            if after != lastLogged || ticks <= 5 {
-                lastLogged = after
-                log("pro set isPro \(before)->\(after) obj=\(hex(obj))")
-            }
+        let after = writeIsPro(obj, 1)
+        attempts += 1
+        if after != lastLogged || attempts <= 5 {
+            lastLogged = after
+            log("pro set isPro \(before)->\(after) try=\(attempts) obj=\(hex(obj))")
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (after == 1 ? 5.0 : 1.5)) { tick() }
     }
 }
 
