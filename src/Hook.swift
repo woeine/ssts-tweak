@@ -590,6 +590,7 @@ private func decodeSwiftStr(_ a: UInt64, _ b: UInt64) -> String? {
 
 @_silgen_name("ssts61_log_model_args")
 public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
+    ModelConfigBridge.applyNow()
     let r = regs
     log("marg raw \(String(r[0], radix:16)) \(String(r[1], radix:16)) \(String(r[2], radix:16)) \(String(r[3], radix:16)) \(String(r[4], radix:16)) \(String(r[5], radix:16)) \(String(r[6], radix:16)) \(String(r[7], radix:16))")
     let fm = FileManager.default
@@ -652,56 +653,56 @@ public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
 // String tokensPath, Int threads)。这里直接按 Swift String 布局写入并每 2s 自检维持。
 private final class ModelConfigBridge {
     private static var base: UInt64 = 0
-    private static var lastApplied = ""
-    private static var ticks = 0
-    private static var copyTried = false
+    private static var keepM = ""
+    private static var keepT = ""
 
     static func start(_ b: UInt64) {
         base = b
-        log("mcfg start rev=0c0b127")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { tick() }
+        log("mcfg jit start rev=1")
     }
 
-    private static func tick() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { tick() }
-        ticks += 1
+    private static func raw4(_ p: UInt64) -> String {
+        return String(readU64(p), radix: 16) + " " + String(readU64(p + 8), radix: 16) + " " + String(readU64(p + 16), radix: 16) + " " + String(readU64(p + 24), radix: 16) + " " + String(readU64(p + 32), radix: 16)
+    }
+
+    // 在宿主读取 cfg 字段前同步调用：用原始 16 字节 copy 写入 (modelPath, tokensPath) + threads=2
+    static func applyNow() {
         let obj = readU64(base + 0x1022_23610)
         let offB = readU64(base + 0x1021_76720)
+        guard obj >= 0x1_0000_0000, (obj & 7) == 0, offB >= 0x8, offB < 0x4000 else {
+            log("mcfg apply bad obj=\(String(obj, radix: 16)) offB=\(String(offB, radix: 16))")
+            return
+        }
         let dir = NSHomeDirectory() + "/Library/Application Support/ssts/models/sense-voice"
         let mp = dir + "/model.int8.onnx"
         let tp = dir + "/tokens.txt"
         let fm = FileManager.default
-        let exM = fm.fileExists(atPath: mp)
-        let exT = fm.fileExists(atPath: tp)
-        var cur = ""
-        if obj >= 0x1_0000_0000, (obj & 7) == 0, offB >= 0x8, offB < 0x4000 {
-            let p = obj + offB
-            cur = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
-            let th = readU64(p + 32)
-            if ticks <= 3 || (ticks % 15 == 0 && cur != mp) {
-                log("mcfg tick #\(ticks) obj=\(String(obj, radix: 16)) offB=\(String(offB, radix: 16)) exM=\(exM) exT=\(exT) cur=[\(cur)] th=\(th)")
-            }
-            if !exM || !exT {
-                if !copyTried {
-                    copyTried = true
-                    log("mcfg files missing -> trigger copy")
-                    DispatchQueue.global(qos: .utility).async { ensureModelFiles() }
-                }
-                return
-            }
-            copyTried = false
-            if cur == mp && th >= 1 { return }
-            if let ps = UnsafeMutablePointer<String>(bitPattern: UInt(p)) { ps.pointee = mp }
-            if let pt = UnsafeMutablePointer<String>(bitPattern: UInt(p + 16)) { pt.pointee = tp }
-            if let pi = UnsafeMutablePointer<Int>(bitPattern: UInt(p + 32)) { pi.pointee = 2 }
-            let readback = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
-            if readback != lastApplied {
-                lastApplied = readback
-                log("mcfg set threads=2 model=[\(mp)] tokens=[\(tp)] readback=[\(readback)]")
-            }
-        } else if ticks <= 3 {
-            log("mcfg tick #\(ticks) obj=\(String(obj, radix: 16)) offB=\(String(offB, radix: 16)) (obj not ready)")
+        guard fm.fileExists(atPath: mp), fm.fileExists(atPath: tp) else {
+            log("mcfg apply files missing")
+            return
         }
+        let p = obj + offB
+        let before = raw4(p)
+        keepM = mp
+        keepT = tp
+        var w0: UInt64 = 0
+        var w1: UInt64 = 0
+        withUnsafeBytes(of: &keepM) { raw in
+            w0 = raw.load(fromByteOffset: 0, as: UInt64.self)
+            w1 = raw.load(fromByteOffset: 8, as: UInt64.self)
+            UnsafeMutableRawPointer(bitPattern: UInt(p))!.copyMemory(from: raw.baseAddress!, byteCount: 16)
+        }
+        withUnsafeBytes(of: &keepT) { raw in
+            UnsafeMutableRawPointer(bitPattern: UInt(p + 16))!.copyMemory(from: raw.baseAddress!, byteCount: 16)
+        }
+        // 额外给写入的字符串对象 +1 retain（宿主复位释放字段时不会把存储弄坏）
+        let retainStub = base + 0x101_b5f390
+        let objWord = (w0 >> 60 == 0) ? w0 : w1
+        if objWord >= 0x1_0000_0000, let op = UnsafeMutableRawPointer(bitPattern: UInt(objWord)) {
+            cRetain(UnsafeRawPointer(bitPattern: UInt(retainStub))!, UnsafeRawPointer(op))
+        }
+        if let pi = UnsafeMutablePointer<Int>(bitPattern: UInt(p + 32)) { pi.pointee = 2 }
+        log("mcfg apply before=[\(before)] after=[\(raw4(p))] s0=[\(w0) \(w1)]")
     }
 }
 
