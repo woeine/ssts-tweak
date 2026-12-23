@@ -644,6 +644,46 @@ public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
     }
 }
 
+// ---- 模型配置注入：把 runner 需要的 (modelPath, tokensPath, threads) 写进宿主单例 ----
+// 宿主只有在 App 内下载模型成功(0x1000def0c 的配置异步函数)时才会填充该字段；
+// 我们免下载内置模型时该字段保持默认空串 → SenseVoiceRunner init 收到空 modelPath → 创建
+// OfflineRecognizer 失败（0x1000f02fc「识别模型初始化失败，请重新下载」）。
+// 字段位置：[0x102223610] 单例 + 偏移变量 [0x102176720]；结构 = (String modelPath,
+// String tokensPath, Int threads)。这里直接按 Swift String 布局写入并每 2s 自检维持。
+private final class ModelConfigBridge {
+    private static var base: UInt64 = 0
+    private static var lastApplied = ""
+
+    static func start(_ b: UInt64) {
+        base = b
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { tick() }
+    }
+
+    private static func tick() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { tick() }
+        let obj = readU64(base + 0x1022_23610)
+        let offB = readU64(base + 0x1021_76720)
+        guard obj >= 0x1_0000_0000, (obj & 7) == 0, offB >= 0x8, offB < 0x4000 else { return }
+        let dir = NSHomeDirectory() + "/Library/Application Support/ssts/models/sense-voice"
+        let mp = dir + "/model.int8.onnx"
+        let tp = dir + "/tokens.txt"
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: mp) || !fm.fileExists(atPath: tp) { return }
+        let p = obj + offB
+        let cur = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
+        let th = readU64(p + 32)
+        if cur == mp && th >= 1 { return }
+        if let ps = UnsafeMutablePointer<String>(bitPattern: UInt(p)) { ps.pointee = mp }
+        if let pt = UnsafeMutablePointer<String>(bitPattern: UInt(p + 16)) { pt.pointee = tp }
+        if let pi = UnsafeMutablePointer<Int>(bitPattern: UInt(p + 32)) { pi.pointee = 2 }
+        let readback = decodeSwiftStr(readU64(p), readU64(p + 8)) ?? ""
+        if readback != lastApplied {
+            lastApplied = readback
+            log("mcfg set threads=2 model=[\(mp)] tokens=[\(tp)] readback=[\(readback)]")
+        }
+    }
+}
+
 // ---- 模型释放 ----------------------------------------------------------------
 private func ensureModelFiles() {
     let fm = FileManager.default
@@ -703,4 +743,5 @@ public func ssts61Boot() {
     }
     PluginBridge.start()
     ProBridge.start(base)
+    ModelConfigBridge.start(base)
 }
