@@ -557,7 +557,7 @@ private final class ProBridge {
 private func decodeSwiftStr(_ a: UInt64, _ b: UInt64) -> String? {
     func large(_ flags: UInt64, _ obj: UInt64) -> String? {
         let hi = UInt8((flags >> 56) & 0xff)
-        if hi != 0xD && hi != 0xC { return nil }
+        if hi != 0xD && hi != 0xC && hi != 0xF && hi != 0xE { return nil }
         let cnt = Int(flags & 0xffff_ffff)
         if cnt <= 0 || cnt > 8192 { return nil }
         var p = obj & 0x7fff_ffff_ffff_ffff
