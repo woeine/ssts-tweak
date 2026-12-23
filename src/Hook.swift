@@ -57,6 +57,12 @@ func cMainSlide() -> UInt64
 @_silgen_name("ssts61_get_keypath")
 func cGetKeypath(_ stub: UnsafeMutableRawPointer, _ pattern: UnsafeRawPointer) -> UnsafeMutableRawPointer?
 
+@_silgen_name("ssts61_model_hook_addr")
+func cModelHookAddr() -> UnsafeMutableRawPointer
+
+@_silgen_name("ssts61_set_model_orig")
+func cSetModelOrig(_ p: UnsafeMutableRawPointer)
+
 @_silgen_name("ssts61_call_get")
 func cCallGet(_ fn: UnsafeRawPointer, _ selfObj: UInt64, _ kp1: UInt64, _ kp2: UInt64, _ out: UnsafeMutableRawPointer)
 
@@ -545,6 +551,67 @@ private final class ProBridge {
     }
 }
 
+// ---- 诊断：SenseVoiceRunner init 入参日志 ------------------------------------
+// 宿主 0x1000efcc8 = runner 初始化（参数为若干 Swift String：模型路径/tokens 路径等）。
+// boot 时把该函数入口改跳到这里，记录实际传入的路径与文件是否存在。
+private func decodeSwiftStr(_ a: UInt64, _ b: UInt64) -> String? {
+    func large(_ flags: UInt64, _ obj: UInt64) -> String? {
+        let hi = UInt8((flags >> 56) & 0xff)
+        if hi != 0xD && hi != 0xC { return nil }
+        let cnt = Int(flags & 0xffff_ffff)
+        if cnt <= 0 || cnt > 8192 { return nil }
+        var p = obj & 0x7fff_ffff_ffff_ffff
+        if p < 0x1_0000_0000 { return nil }
+        p += 0x20
+        guard let base = UnsafeRawPointer(bitPattern: UInt(p)) else { return nil }
+        let buf = UnsafeRawBufferPointer(start: base, count: cnt)
+        return String(bytes: buf, encoding: .utf8)
+    }
+    func small(_ chars: UInt64, _ flags: UInt64) -> String? {
+        let fb = UInt8((flags >> 56) & 0xff)
+        if (fb & 0xf0) != 0xe0 { return nil }
+        let cnt = Int(fb & 0x0f)
+        if cnt <= 0 { return nil }
+        var bytes: [UInt8] = []
+        var c = chars
+        for _ in 0..<min(cnt, 8) { bytes.append(UInt8(c & 0xff)); c >>= 8 }
+        if cnt > 8 {
+            var f = flags
+            for _ in 8..<cnt { bytes.append(UInt8(f & 0xff)); f >>= 8 }
+        }
+        return String(bytes: bytes, encoding: .utf8)
+    }
+    if let s = large(a, b) { return s }
+    if let s = large(b, a) { return s }
+    if let s = small(a, b) { return s }
+    if let s = small(b, a) { return s }
+    return nil
+}
+
+@_silgen_name("ssts61_log_model_args")
+public func ssts61LogModelArgs(_ regs: UnsafePointer<UInt64>) {
+    let r = regs
+    log("marg raw \(String(r[0], radix:16)) \(String(r[1], radix:16)) \(String(r[2], radix:16)) \(String(r[3], radix:16)) \(String(r[4], radix:16)) \(String(r[5], radix:16)) \(String(r[6], radix:16)) \(String(r[7], radix:16))")
+    let fm = FileManager.default
+    var i = 0
+    while i + 1 < 8 {
+        if let str = decodeSwiftStr(r[i], r[i + 1]) {
+            var extra = ""
+            if str.hasPrefix("/") {
+                if let attrs = try? fm.attributesOfItem(atPath: str) {
+                    let sz = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+                    extra = " exists size=\(sz)"
+                } else {
+                    extra = " MISSING"
+                }
+            }
+            log("marg str\(i / 2): [\(str)]\(extra)")
+        }
+        i += 2
+    }
+    log("marg tail x6=\(r[6]) x7=\(r[7])")
+}
+
 // ---- 模型释放 ----------------------------------------------------------------
 private func ensureModelFiles() {
     let fm = FileManager.default
@@ -592,6 +659,10 @@ public func ssts61Boot() {
     // 让 App 的 __TEXT 里被补丁过的函数入口跳到我们的 hook
     cSetSlot(UnsafeMutableRawPointer(bitPattern: UInt(base + kSlotVA))!, cHookAddr())
     cSetOrig(UnsafeMutableRawPointer(bitPattern: UInt(base + kOrigAfterPrologue))!)
+    // 诊断 hook：SenseVoiceRunner init 入口（slot2 @ 0x10326bf08 -> 0x1000efcd4）
+    cSetSlot(UnsafeMutableRawPointer(bitPattern: UInt(base + 0x1032_6bf08))!, cModelHookAddr())
+    cSetModelOrig(UnsafeMutableRawPointer(bitPattern: UInt(base + 0x1000_efcd4))!)
+    log("model hook slot2=\(String(base + 0x1032_6bf08, radix: 16))")
     log("boot base=\(String(base, radix: 16)) EP=\(MemoryLayout<EP>.size) Seg=\(MemoryLayout<Seg>.size) EPopt=\(MemoryLayout<EP?>.size)")
 
     // 模型拷贝、插件稿后台扫描都放到后台线程，避免阻塞启动

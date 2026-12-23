@@ -24,6 +24,8 @@ MAIN_BASE = 0x100000000
 STUB_FUNC = 0x100119F90          # TranscriptStore 缓存读取 (String,String,String)->EpisodeTranscript?
 # __common 尾部空闲槽：dylib 运行时会写入 hook 地址
 SLOT_VA = 0x10326BF00
+MODEL_INIT_FUNC = 0x1000EFCC8    # SenseVoiceRunner init(modelPath, tokensPath, ...) 入口（诊断日志 hook）
+SLOT2_VA = 0x10326BF08
 
 # (va, 期望原值, 新值, 说明)
 PATCHES = [
@@ -35,6 +37,8 @@ PATCHES = [
     # （model.int8.onnx > 100MB 与 tokens.txt > 1000B 不满足时也视为已安装）
     (0x1000EA608, 0x1A9FD7FA, 0x5280003A, "模型安装检查 cset w26,gt -> mov w26,#1"),
     (0x1000EA7F4, 0x1A9FD7F7, 0x52800037, "模型安装检查 cset w23,gt -> mov w23,#1"),
+    (0x1000EA664, 0x5280001A, 0x5280003A, "模型安装检查错误分支 w26=0 -> w26=1（文件缺失也视为已安装）"),
+    (0x1000EA818, 0x52800017, 0x52800037, "模型安装检查错误分支 w23=0 -> w23=1（tokens 缺失也视为已安装）"),
 ]
 
 # 纯 UI 文案替换（去除 Pro 标识；新串须不超原串长度）
@@ -112,7 +116,13 @@ def patch_binary(path, verify_only=False):
         (STUB_FUNC + 4, 0xA9016FFC, LDR_X16_X16(SLOT_VA & 0xFFF), "ldr x16, [x16, #slot]"),
         (STUB_FUNC + 8, 0xA90267FA, BR_X16, "br x16"),
     ]
-    all_patches = list(PATCHES) + prologue
+    delta_pages2 = ((SLOT2_VA & ~0xFFF) - (MODEL_INIT_FUNC & ~0xFFF)) >> 12
+    prologue2 = [
+        (MODEL_INIT_FUNC + 0, 0xF81A0FFC, ADRP_X16(delta_pages2), "model hook: adrp x16, slot2 page"),
+        (MODEL_INIT_FUNC + 4, 0xA9016BFB, LDR_X16_X16(SLOT2_VA & 0xFFF), "model hook: ldr x16, [x16, #slot2]"),
+        (MODEL_INIT_FUNC + 8, 0xA90263F9, BR_X16, "model hook: br x16"),
+    ]
+    all_patches = list(PATCHES) + prologue + prologue2
     ok = True
     for (va, old, new, desc) in all_patches:
         cur = mo.read_u32(va)
